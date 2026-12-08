@@ -93,13 +93,43 @@ CREATE TABLE IF NOT EXISTS auto_replies (
     enabled    INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS leads (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+    visitor_id      INTEGER REFERENCES visitors(id) ON DELETE SET NULL,
+    name            TEXT NOT NULL,
+    contact         TEXT NOT NULL,
+    content         TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'new',       -- new | handled
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id   INTEGER,
+    actor      TEXT,
+    action     TEXT NOT NULL,
+    target     TEXT,
+    detail     TEXT,
+    ip         TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at DESC);
 """
+
+# 轻量迁移：SQLite 的 ALTER TABLE ADD COLUMN 只能在缺列时执行。
+MIGRATIONS = [
+    ("conversations", "note", "TEXT"),
+]
 
 DEFAULT_SETTINGS = {
     "site_name": "OpenKefu 在线客服",
     "welcome_message": "您好，欢迎咨询。请描述您的问题，我们会尽快为您解答。",
     "offline_message": "当前客服不在线，您可以先留言，我们上线后会第一时间回复您。",
-    "work_hours": "09:00-18:00",
+    # 留空表示 7×24 小时接待；填 "09:00-18:00" 则仅在该时段自动分配坐席
+    "work_hours": "",
     "auto_assign": "1",
     "bot_name": "智能助手",
     "auto_reply_enabled": "1",
@@ -155,6 +185,10 @@ def init_db() -> None:
     with _write_lock:
         conn = connect()
         conn.executescript(SCHEMA)
+        for table, column, ddl in MIGRATIONS:
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
         conn.commit()
 
     for key, value in DEFAULT_SETTINGS.items():
@@ -317,7 +351,11 @@ def open_conversation(visitor_id: int, source: str = "") -> dict:
         return row
 
     ts = now()
-    agent = pick_idle_agent() if get_setting("auto_assign", "1") == "1" else None
+    agent = (
+        pick_idle_agent()
+        if get_setting("auto_assign", "1") == "1" and within_work_hours()
+        else None
+    )
     cid = execute(
         "INSERT INTO conversations(visitor_id, agent_id, status, source, created_at,"
         " accepted_at, last_message_at) VALUES(?,?,?,?,?,?,?)",
@@ -357,7 +395,15 @@ def list_conversations(
     keyword: str = "",
     limit: int = 50,
     offset: int = 0,
+    visible_to: int | None = None,
+    unread_only: bool = False,
 ) -> list[dict]:
+    """List conversations.
+
+    ``visible_to`` restricts the result to what a normal agent may handle: the
+    queue (unassigned) plus conversations assigned to that agent. Admins pass
+    ``None`` and see everything.
+    """
     where = ["1 = 1"]
     params: list[Any] = []
     if status in ("queued", "active", "closed"):
@@ -366,10 +412,18 @@ def list_conversations(
     if agent_id:
         where.append("c.agent_id = ?")
         params.append(agent_id)
+    if visible_to:
+        where.append("(c.agent_id IS NULL OR c.agent_id = ?)")
+        params.append(visible_to)
+    if unread_only:
+        where.append("c.unread_agent > 0")
     if keyword.strip():
-        where.append("(v.name LIKE ? OR c.id = ?)")
         like = f"%{keyword.strip()}%"
-        params.extend([like, int(keyword) if keyword.isdigit() else -1])
+        where.append(
+            "(v.name LIKE ? OR c.id = ? OR EXISTS (SELECT 1 FROM messages m"
+            " WHERE m.conversation_id = c.id AND m.content LIKE ?))"
+        )
+        params.extend([like, int(keyword) if keyword.isdigit() else -1, like])
     sql = (
         "SELECT c.*, v.name AS visitor_name, a.display_name AS agent_name,"
         " a.color AS agent_color,"
@@ -385,6 +439,24 @@ def list_conversations(
         " ORDER BY c.last_message_at DESC LIMIT ? OFFSET ?"
     )
     return q(sql, (*params, limit, offset))
+
+
+def set_conversation_note(cid: int, note: str) -> dict | None:
+    execute("UPDATE conversations SET note = ? WHERE id = ?", (note[:1000], cid))
+    return conversation_detail(cid)
+
+
+def search_messages(keyword: str, limit: int = 60) -> list[dict]:
+    like = f"%{keyword.strip()}%"
+    return q(
+        "SELECT m.id, m.conversation_id, m.sender_type, m.sender_name, m.kind,"
+        " m.content, m.created_at, v.name AS visitor_name, c.status AS conv_status"
+        " FROM messages m"
+        " JOIN conversations c ON c.id = m.conversation_id"
+        " JOIN visitors v ON v.id = c.visitor_id"
+        " WHERE m.content LIKE ? ORDER BY m.id DESC LIMIT ?",
+        (like, limit),
+    )
 
 
 def accept_conversation(cid: int, agent_id: int) -> dict | None:
@@ -489,6 +561,14 @@ def delete_quick_reply(reply_id: int) -> None:
     execute("DELETE FROM quick_replies WHERE id = ?", (reply_id,))
 
 
+def get_quick_reply(reply_id: int) -> dict | None:
+    return q1(
+        "SELECT q.*, a.display_name AS owner_name FROM quick_replies q"
+        " LEFT JOIN agents a ON a.id = q.agent_id WHERE q.id = ?",
+        (reply_id,),
+    )
+
+
 def list_auto_replies() -> list[dict]:
     return q("SELECT * FROM auto_replies ORDER BY id")
 
@@ -575,3 +655,181 @@ def stats_overview(days: int = 7) -> dict:
         "avg_first_response": avg_first_response,
         "trend": trend,
     }
+
+
+def agent_performance(days: int = 7) -> list[dict]:
+    """Per-agent workload, response speed and rating over the last N days."""
+    since = now() - days * 86400
+    rows = q(
+        "SELECT a.id, a.display_name, a.username, a.color, a.role, a.status,"
+        " (SELECT COUNT(*) FROM conversations c WHERE c.agent_id = a.id"
+        "  AND c.created_at >= ?) AS conversations,"
+        " (SELECT COUNT(*) FROM conversations c WHERE c.agent_id = a.id"
+        "  AND c.closed_at >= ?) AS closed,"
+        " (SELECT COUNT(*) FROM messages m WHERE m.sender_id = a.id"
+        "  AND m.sender_type = 'agent' AND m.created_at >= ?) AS messages,"
+        " (SELECT AVG(c.rating) FROM conversations c WHERE c.agent_id = a.id"
+        "  AND c.rating IS NOT NULL AND c.created_at >= ?) AS avg_rating,"
+        " (SELECT COUNT(*) FROM conversations c WHERE c.agent_id = a.id"
+        "  AND c.rating IS NOT NULL AND c.created_at >= ?) AS rating_count"
+        " FROM agents a ORDER BY messages DESC",
+        (since, since, since, since, since),
+    )
+    # First response per conversation, averaged per agent.
+    detail = q(
+        "SELECT c.agent_id, c.id,"
+        " (SELECT MIN(m.created_at) FROM messages m WHERE m.conversation_id = c.id"
+        "  AND m.sender_type = 'visitor') AS first_visitor,"
+        " (SELECT MIN(m.created_at) FROM messages m WHERE m.conversation_id = c.id"
+        "  AND m.sender_type = 'agent' AND m.sender_id = c.agent_id) AS first_agent"
+        " FROM conversations c WHERE c.agent_id IS NOT NULL AND c.created_at >= ?",
+        (since,),
+    )
+    buckets: dict[int, list[int]] = {}
+    for r in detail:
+        if r["first_visitor"] and r["first_agent"] and r["first_agent"] >= r["first_visitor"]:
+            buckets.setdefault(r["agent_id"], []).append(r["first_agent"] - r["first_visitor"])
+    for row in rows:
+        deltas = buckets.get(row["id"], [])
+        # None 表示样本不足；0 表示确实在 1 秒内响应，两者要区分
+        row["avg_first_response"] = round(sum(deltas) / len(deltas)) if deltas else None
+        row["response_samples"] = len(deltas)
+        row["avg_rating"] = round(row["avg_rating"], 2) if row["avg_rating"] else 0
+    return rows
+
+
+def rating_breakdown(days: int = 30, limit: int = 50) -> dict:
+    since = now() - days * 86400
+    dist = {str(i): 0 for i in range(1, 6)}
+    for r in q(
+        "SELECT rating, COUNT(*) AS n FROM conversations"
+        " WHERE rating IS NOT NULL AND created_at >= ? GROUP BY rating",
+        (since,),
+    ):
+        if r["rating"]:
+            dist[str(r["rating"])] = r["n"]
+    recent = q(
+        "SELECT c.id, c.rating, c.rating_comment, c.closed_at, c.created_at,"
+        " v.name AS visitor_name, a.display_name AS agent_name"
+        " FROM conversations c JOIN visitors v ON v.id = c.visitor_id"
+        " LEFT JOIN agents a ON a.id = c.agent_id"
+        " WHERE c.rating IS NOT NULL AND c.created_at >= ?"
+        " ORDER BY c.id DESC LIMIT ?",
+        (since, limit),
+    )
+    total = sum(dist.values())
+    avg = q1(
+        "SELECT AVG(rating) AS v FROM conversations"
+        " WHERE rating IS NOT NULL AND created_at >= ?",
+        (since,),
+    )["v"]
+    return {
+        "distribution": dist,
+        "total": total,
+        "avg": round(avg, 2) if avg else 0,
+        "recent": recent,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# offline leads
+# --------------------------------------------------------------------------- #
+def create_lead(
+    name: str, contact: str, content: str,
+    conversation_id: int | None = None, visitor_id: int | None = None,
+) -> dict:
+    lid = execute(
+        "INSERT INTO leads(conversation_id, visitor_id, name, contact, content, status, created_at)"
+        " VALUES(?,?,?,?,?,'new',?)",
+        (conversation_id, visitor_id, name[:64], contact[:120], content[:2000], now()),
+    )
+    return q1("SELECT * FROM leads WHERE id = ?", (lid,))  # type: ignore[return-value]
+
+
+def list_leads(status: str | None = None, limit: int = 100) -> list[dict]:
+    where, params = "1 = 1", []
+    if status in ("new", "handled"):
+        where = "l.status = ?"
+        params.append(status)
+    return q(
+        "SELECT l.*, v.name AS visitor_name FROM leads l"
+        " LEFT JOIN visitors v ON v.id = l.visitor_id"
+        f" WHERE {where} ORDER BY l.id DESC LIMIT ?",
+        (*params, limit),
+    )
+
+
+def mark_lead(lead_id: int, status: str) -> None:
+    execute("UPDATE leads SET status = ? WHERE id = ?", (status, lead_id))
+
+
+# --------------------------------------------------------------------------- #
+# audit log
+# --------------------------------------------------------------------------- #
+def audit(
+    action: str, actor: dict | None = None, target: str = "",
+    detail: str = "", ip: str = "",
+) -> None:
+    execute(
+        "INSERT INTO audit_logs(agent_id, actor, action, target, detail, ip, created_at)"
+        " VALUES(?,?,?,?,?,?,?)",
+        (
+            actor["id"] if actor else None,
+            actor["username"] if actor else "system",
+            action,
+            target[:200],
+            detail[:500],
+            ip[:64],
+            now(),
+        ),
+    )
+
+
+def list_audit(limit: int = 100, action: str = "") -> list[dict]:
+    if action:
+        return q(
+            "SELECT * FROM audit_logs WHERE action = ? ORDER BY id DESC LIMIT ?",
+            (action, limit),
+        )
+    return q("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,))
+
+
+# --------------------------------------------------------------------------- #
+# work hours
+# --------------------------------------------------------------------------- #
+def parse_work_hours(text: str) -> tuple[int, int] | None:
+    """Parse ``09:00-18:00`` into minutes since midnight."""
+    try:
+        start, end = str(text).replace(" ", "").split("-")
+        sh, sm = start.split(":")
+        eh, em = end.split(":")
+        s = int(sh) * 60 + int(sm)
+        e = int(eh) * 60 + int(em)
+        if 0 <= s < 1440 and 0 <= e <= 1440:
+            return (s, e)
+    except (ValueError, AttributeError):
+        return None
+    return None
+
+
+def within_work_hours(text: str | None = None) -> bool:
+    window = parse_work_hours(text if text is not None else (get_setting("work_hours", "") or ""))
+    if not window:
+        return True  # unparsable → do not block
+    start, end = window
+    if start == end:
+        return True  # 24h
+    current = datetime.now()
+    minutes = current.hour * 60 + current.minute
+    if start < end:
+        return start <= minutes < end
+    return minutes >= start or minutes < end  # overnight window
+
+
+def online_agent_rows() -> list[dict]:
+    return q(
+        "SELECT a.*, (SELECT COUNT(*) FROM conversations c"
+        " WHERE c.agent_id = a.id AND c.status = 'active') AS active_count"
+        " FROM agents a WHERE a.status IN ('online','busy')"
+        " ORDER BY active_count ASC, a.id"
+    )

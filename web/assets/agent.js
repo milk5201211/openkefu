@@ -12,6 +12,7 @@
     quickReplies: [],
     socket: null,
     search: "",
+    unreadOnly: false,
     typingTimer: null,
     lastTypingAt: 0,
     refreshTimer: null,
@@ -96,6 +97,10 @@
   }
 
   function bindUi() {
+    if (window.matchMedia("(max-width: 860px)").matches) {
+      $("agentInput").placeholder = "输入回复内容…";
+      $("search").placeholder = "搜索会话或消息";
+    }
     $("myStatus").addEventListener("change", async () => {
       paintDot();
       const status = $("myStatus").value;
@@ -124,6 +129,17 @@
       }, 250);
     });
 
+    $("chipUnread").addEventListener("click", () => {
+      state.unreadOnly = !state.unreadOnly;
+      $("chipUnread").classList.toggle("on", state.unreadOnly);
+      $("chipUnread").setAttribute("aria-pressed", String(state.unreadOnly));
+      refresh();
+    });
+
+    $("btnBack").addEventListener("click", () => {
+      document.body.classList.remove("conv-open");
+    });
+
     $("convList").addEventListener("click", (e) => {
       const card = e.target.closest(".conv");
       if (card) openConversation(Number(card.dataset.id));
@@ -150,9 +166,13 @@
     });
 
     $("btnQr").addEventListener("click", () => $("qrPanel").classList.toggle("open"));
+    $("btnQrManage").addEventListener("click", openQuickManager);
     $("btnImg").addEventListener("click", () => $("fileInput").click());
     $("fileInput").addEventListener("change", uploadImage);
     $("chatActions").addEventListener("click", handleAction);
+    $("convInfo").addEventListener("click", (e) => {
+      if (e.target.closest("#btnNote")) editNote();
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -165,7 +185,9 @@
       const results = await Promise.all(
         STATUSES.map((status) =>
           App.api("/api/conversations?status=" + status +
-            "&limit=80" + (state.search ? "&keyword=" + encodeURIComponent(state.search) : ""))
+            "&limit=80" +
+            (state.search ? "&keyword=" + encodeURIComponent(state.search) : "") +
+            (state.unreadOnly ? "&unread=1" : ""))
         )
       );
       STATUSES.forEach((status, i) => { state.lists[status] = results[i].conversations || []; });
@@ -277,6 +299,7 @@
       $("composer").hidden = true;
       $("messages").hidden = true;
       $("chatEmpty").hidden = false;
+      document.body.classList.remove("conv-open");
       return;
     }
     $("curName").textContent = c.visitor_name || "访客";
@@ -285,13 +308,17 @@
     const statusLabel = c.status === "active" ? "进行中" : c.status === "queued" ? "等待接入" : "已结束";
     const mine = !c.agent_id || (state.me && c.agent_id === state.me.id) ||
       (state.me && state.me.role === "admin");
+    const agentLabel = c.agent_name
+      ? (c.agent_name.indexOf("客服") === 0 ? c.agent_name : "客服 " + c.agent_name)
+      : "";
     $("curSub").textContent = "#" + c.id + " · " + statusLabel +
-      (c.agent_name ? " · 客服 " + c.agent_name : "") +
-      (!mine ? " · 当前由 " + (c.agent_name || "其他客服") + " 接待" : "");
+      (agentLabel ? " · " + agentLabel : "") +
+      (!mine ? " · 当前由" + (agentLabel || "其他客服") + "接待" : "");
+    $("curSub").title = $("curSub").textContent;
     $("chatEmpty").hidden = true;
     $("messages").hidden = false;
     $("composer").hidden = c.status === "closed" || !mine;
-    if (!mine) $("agentInput").placeholder = "该会话由其他客服接待，转接后可回复";
+    if (!mine) $("agentInput").placeholder = "其他客服接待中，转接后可回复";
 
     const actions = [];
     if (c.status === "queued" && mine) {
@@ -304,6 +331,7 @@
       actions.push('<span class="badge gray">会话已结束</span>');
     }
     $("chatActions").innerHTML = actions.join("");
+    document.body.classList.add("conv-open");
   }
 
   function bubble(message) {
@@ -375,7 +403,33 @@
       (c.rating
         ? row("满意度", '<span class="rating-stars">' + "★".repeat(c.rating) + "</span> " + c.rating + ".0")
         : "") +
-      (c.rating_comment ? row("评价内容", c.rating_comment) : "");
+      (c.rating_comment ? row("评价内容", c.rating_comment) : "") +
+      '<div class="note-box"><div class="note-head"><span>会话备注</span>' +
+      '<button class="btn ghost sm" id="btnNote">' + (c.note ? "编辑" : "添加") + "</button></div>" +
+      '<div class="note-text">' + (c.note ? App.esc(c.note) : '<span class="muted">仅内部可见，不会发送给访客</span>') +
+      "</div></div>";
+  }
+
+  function editNote() {
+    const c = state.current;
+    if (!c) return;
+    const modal = App.openModal("会话备注 #" + c.id,
+      '<div class="field"><label>备注内容</label>' +
+      '<textarea id="noteInput" rows="4" maxlength="1000" placeholder="例如：高意向客户，周五回访">' +
+      App.esc(c.note || "") + "</textarea></div>",
+      '<button class="btn" data-close>取消</button><button class="btn primary" id="btnSaveNote">保存</button>');
+    modal.querySelector("#btnSaveNote").addEventListener("click", async () => {
+      const note = modal.querySelector("#noteInput").value;
+      try {
+        const res = await App.api("/api/conversations/" + c.id + "/note", {
+          method: "PATCH", body: { note },
+        });
+        state.current = Object.assign({}, state.current, res.conversation);
+        App.closeModal();
+        renderInfo();
+        App.toast("备注已保存", "ok");
+      } catch (err) { App.toast(err.message, "err"); }
+    });
   }
 
   function row(key, value) {
@@ -408,6 +462,65 @@
         input.value = item.content;
         input.focus();
         $("qrPanel").classList.remove("open");
+      });
+    });
+  }
+
+  function openQuickManager() {
+    const isAdmin = state.me && state.me.role === "admin";
+    const canDelete = (q) =>
+      isAdmin || (q.agent_id !== null && q.agent_id === state.me.id);
+
+    const list = state.quickReplies.length
+      ? state.quickReplies.map((q) =>
+          '<div class="qr-manage-row"><div class="qr-manage-main"><div class="t">' +
+          App.esc(q.title) + ' <span class="badge ' + (q.agent_id ? "blue" : "gray") + '">' +
+          (q.agent_id ? "我的" : "公共") + "</span></div>" +
+          '<div class="s">' + App.esc(q.content) + "</div></div>" +
+          (canDelete(q)
+            ? '<button class="btn ghost sm" data-qrdel="' + q.id + '">删除</button>'
+            : "") + "</div>").join("")
+      : '<div class="empty" style="padding:12px 0">暂无话术</div>';
+
+    const body =
+      '<div class="field"><label>新增个人话术（仅自己可见）</label>' +
+      '<input type="text" id="qmTitle" placeholder="标题，如：催付话术" maxlength="64"></div>' +
+      '<div class="field" style="margin-top:10px"><textarea id="qmContent" rows="2" ' +
+      'placeholder="话术内容" maxlength="2000"></textarea></div>' +
+      '<div class="filter-row" style="margin-top:10px">' +
+      '<button class="btn primary sm" id="qmAdd">添加</button>' +
+      (isAdmin ? '<label class="muted small" style="display:flex;gap:6px;align-items:center">' +
+        '<input type="checkbox" id="qmPublic"> 作为公共话术（全员可用）</label>' : "") +
+      "</div>" +
+      '<h4 style="margin:18px 0 8px;font-size:13px;color:var(--text-2)">全部话术</h4>' +
+      '<div class="qr-manage-list">' + list + "</div>";
+
+    const modal = App.openModal("快捷回复管理", body);
+
+    modal.querySelector("#qmAdd").addEventListener("click", async () => {
+      const title = modal.querySelector("#qmTitle").value.trim();
+      const content = modal.querySelector("#qmContent").value.trim();
+      if (!title || !content) return App.toast("请填写标题与内容", "err");
+      const pub = isAdmin && modal.querySelector("#qmPublic") && modal.querySelector("#qmPublic").checked;
+      try {
+        await App.api("/api/quick-replies", {
+          method: "POST",
+          body: { title, content, scope: pub ? "public" : "personal" },
+        });
+        App.closeModal();
+        App.toast("话术已添加", "ok");
+        await loadQuickReplies();
+      } catch (err) { App.toast(err.message, "err"); }
+    });
+
+    modal.querySelectorAll("[data-qrdel]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await App.api("/api/quick-replies/" + btn.dataset.qrdel, { method: "DELETE" });
+          App.closeModal();
+          App.toast("已删除", "ok");
+          await loadQuickReplies();
+        } catch (err) { App.toast(err.message, "err"); }
       });
     });
   }
@@ -544,19 +657,37 @@
     }
 
     if (action === "transfer") {
-      const options = state.agents
-        .filter((a) => a.id !== state.me.id && a.role !== "admin")
-        .map((a) => ({
-          id: a.id,
-          title: a.display_name,
-          desc: App.statusText(a.status) + (a.active_count ? " · 当前 " + a.active_count + " 个会话" : ""),
-        }));
-      if (!options.length) return App.toast("没有可转接的其他坐席", "err");
-      const html = options.map((o) =>
-        '<div class="info-row" style="justify-content:space-between;align-items:center">' +
-        '<span>' + App.esc(o.title) + ' <span class="muted small">' + App.esc(o.desc) + "</span></span>" +
-        '<button class="btn sm" data-transfer="' + o.id + '">转接</button></div>').join("");
-      const modal = App.openModal("转接会话", html);
+      const others = state.agents.filter((a) => a.id !== state.me.id);
+      const online = others.filter((a) => a.status !== "offline");
+      const offline = others.filter((a) => a.status === "offline");
+
+      const rowFor = (o) => {
+        const isOffline = o.status === "offline";
+        const count = o.active_count ? " · 当前 " + o.active_count + " 个会话" : "";
+        return '<div class="transfer-row' + (isOffline ? " off" : "") + '">' +
+          '<div class="avatar" style="background:' + (o.color || "#94a3b8") + '">' +
+          App.esc(App.initials(o.display_name)) + "</div>" +
+          '<div class="transfer-main"><div class="t">' + App.esc(o.display_name) + "</div>" +
+          '<div class="s">' + App.statusText(o.status) + count + "</div></div>" +
+          (isOffline
+            ? '<span class="badge gray">离线</span>'
+            : '<button class="btn sm" data-transfer="' + o.id + '">转接</button>') +
+          "</div>";
+      };
+
+      const html =
+        '<p class="muted small" style="margin:0 0 10px">' +
+        "转接后该会话的后续消息由新客服接待，历史记录完整保留。</p>" +
+        '<div class="transfer-row queue"><div class="transfer-main">' +
+        '<div class="t">退回公共排队</div><div class="s">等待任意在线客服接入</div></div>' +
+        '<button class="btn sm" data-transfer="0">退回</button></div>' +
+        (online.length ? '<div class="transfer-group">在线坐席</div>' + online.map(rowFor).join("") : "") +
+        (offline.length
+          ? '<div class="transfer-group">离线坐席（不可转接）</div>' + offline.map(rowFor).join("")
+          : "") +
+        (!online.length ? '<p class="muted small">当前没有其他在线坐席，可先退回排队。</p>' : "");
+
+      const modal = App.openModal("转接会话 #" + cid, html);
       modal.addEventListener("click", async (e) => {
         const b = e.target.closest("button[data-transfer]");
         if (!b) return;
@@ -566,9 +697,11 @@
             method: "POST", body: { agent_id: Number(b.dataset.transfer) },
           });
           App.closeModal();
+          document.body.classList.remove("conv-open");
+          state.current = null;
+          renderHeader();
           await refresh();
-          await openConversation(cid);
-          App.toast("已转接", "ok");
+          App.toast(Number(b.dataset.transfer) === 0 ? "已退回排队" : "已转接", "ok");
         } catch (err) { App.toast(err.message, "err"); b.disabled = false; }
       });
     }
@@ -597,6 +730,9 @@
           scheduleRefresh();
         } else if (data.type === "conversation:new") {
           App.toast("有新的访客会话", "");
+          scheduleRefresh();
+        } else if (data.type === "lead") {
+          App.toast("收到新的访客留言", "ok");
           scheduleRefresh();
         } else if (data.type === "conversation:update" || data.type === "conversation") {
           scheduleRefresh();

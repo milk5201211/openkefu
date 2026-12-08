@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import mimetypes
@@ -25,7 +26,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, config, db
+from . import auth, config, db, ratelimit
 from .hub import hub
 
 WEB_DIR = config.BASE_DIR / "web"
@@ -35,7 +36,24 @@ WEB_DIR = config.BASE_DIR / "web"
 async def lifespan(app: FastAPI):
     db.init_db()
     app.state.secret = auth.load_secret()
-    yield
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+
+    def _quiet_disconnect(loop_: asyncio.AbstractEventLoop, context: dict) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        if previous is not None:
+            previous(loop_, context)
+        else:
+            loop_.default_exception_handler(context)
+
+    # 浏览器关页、网络抖动导致的连接重置属于正常现象，不应刷成错误堆栈。
+    loop.set_exception_handler(_quiet_disconnect)
+    try:
+        yield
+    finally:
+        loop.set_exception_handler(previous)
 
 
 app = FastAPI(title="OpenKefu", version="1.0.0", lifespan=lifespan)
@@ -64,14 +82,38 @@ def public_agent(row: dict) -> dict:
 
 def public_config() -> dict:
     settings = db.all_settings()
+    in_hours = db.within_work_hours(settings.get("work_hours", ""))
+    # 与自动分配口径一致：以坐席状态为准，而不是当前 WebSocket 连接数
+    online_agents = db.q1(
+        "SELECT COUNT(*) AS n FROM agents WHERE status IN ('online','busy')"
+    )["n"] > 0
     return {
         "site_name": settings.get("site_name", "OpenKefu"),
         "welcome_message": settings.get("welcome_message", ""),
         "offline_message": settings.get("offline_message", ""),
         "work_hours": settings.get("work_hours", ""),
         "accent_color": settings.get("accent_color", "#2563eb"),
-        "agent_online": bool(hub.online_agent_ids()),
+        "bot_name": settings.get("bot_name", "智能助手"),
+        "agent_online": online_agents,
+        "in_work_hours": in_hours,
+        # 是否真正有人能在工作时间内接待
+        "accepting": online_agents and in_hours,
+        "lead_enabled": True,
     }
+
+
+def client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def limit(request: Request, bucket: str, budget: int, window: int = 60,
+          identity: str | None = None) -> None:
+    key = identity or client_ip(request)
+    if not ratelimit.allow(bucket, key, budget, window):
+        raise HTTPException(status_code=429, detail="操作过于频繁，请稍后再试")
 
 
 async def current_agent(request: Request) -> dict:
@@ -166,6 +208,17 @@ class TransferIn(BaseModel):
     agent_id: int
 
 
+class NoteIn(BaseModel):
+    note: str = Field(default="", max_length=1000)
+
+
+class LeadIn(BaseModel):
+    token: str = ""
+    name: str = Field(min_length=1, max_length=64)
+    contact: str = Field(min_length=1, max_length=120)
+    content: str = Field(min_length=1, max_length=2000)
+
+
 class StatusIn(BaseModel):
     status: str
 
@@ -192,6 +245,7 @@ class AgentUpdateIn(BaseModel):
 class QuickReplyIn(BaseModel):
     title: str = Field(min_length=1, max_length=64)
     content: str = Field(min_length=1, max_length=2000)
+    scope: str = "personal"          # personal | public
 
 
 class AutoReplyIn(BaseModel):
@@ -217,8 +271,11 @@ class SettingsIn(BaseModel):
 # --------------------------------------------------------------------------- #
 @app.post("/api/auth/login")
 async def login(body: LoginIn, request: Request, response: Response):
+    limit(request, "login", budget=20, window=60)
     agent = db.get_agent_by_username(body.username.strip())
     if not agent or not auth.verify_password(body.password, agent["password_hash"]):
+        db.audit("login_failed", None, body.username.strip()[:64],
+                 "密码错误或账号不存在", client_ip(request))
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     token = auth.sign_token(
         {"sub": agent["id"], "role": agent["role"]}, request.app.state.secret
@@ -229,6 +286,7 @@ async def login(body: LoginIn, request: Request, response: Response):
     response.set_cookie(
         "kefu_token", token, httponly=True, samesite="lax", max_age=config.TOKEN_TTL
     )
+    db.audit("login", agent, "", "", client_ip(request))
     return {"token": token, "agent": public_agent(db.get_agent(agent["id"]))}
 
 
@@ -277,6 +335,7 @@ async def agents_create(body: AgentCreateIn, admin: dict = Depends(admin_only)):
     aid = db.create_agent(
         body.username.strip(), body.password, body.display_name.strip(), body.role
     )
+    db.audit("agent_create", admin, f"agent:{aid}", body.username.strip())
     return {"agent": public_agent(db.get_agent(aid))}
 
 
@@ -297,6 +356,7 @@ async def agents_update(agent_id: int, body: AgentUpdateIn, admin: dict = Depend
             raise HTTPException(status_code=400, detail="密码至少 6 位")
         fields["password_hash"] = auth.hash_password(body.password)
     db.update_agent(agent_id, **fields)
+    db.audit("agent_update", admin, f"agent:{agent_id}", ",".join(fields.keys()))
     return {"agent": public_agent(db.get_agent(agent_id))}
 
 
@@ -307,6 +367,7 @@ async def agents_delete(agent_id: int, admin: dict = Depends(admin_only)):
     if not db.get_agent(agent_id):
         raise HTTPException(status_code=404, detail="坐席不存在")
     db.delete_agent(agent_id)
+    db.audit("agent_delete", admin, f"agent:{agent_id}")
     return {"ok": True}
 
 
@@ -344,10 +405,10 @@ async def visitor_session(body: VisitorSessionIn, request: Request):
         visitor = db.create_visitor(ip, ua[:400], (body.referer or "")[:500])
     conversation = db.open_conversation(visitor["id"], body.source[:200])
     snapshot = _snapshot(visitor, conversation)
-    if conversation["status"] == "queued" and not conversation["agent_id"]:
-        await hub.to_agents(
-            {"type": "conversation:new", "conversation": db.conversation_detail(conversation["id"])}
-        )
+    # 无论是否已自动分配，都通知在线客服，否则新会话不会实时出现在列表里
+    await hub.to_agents(
+        {"type": "conversation:new", "conversation": db.conversation_detail(conversation["id"])}
+    )
     return snapshot
 
 
@@ -359,7 +420,10 @@ async def visitor_state(token: str = Query("")):
 
 
 @app.post("/api/visitor/message")
-async def visitor_message(body: VisitorMessageIn):
+async def visitor_message(body: VisitorMessageIn, request: Request):
+    # 以访客令牌为准（同一出口 IP 下可能有多个真实访客），IP 只做粗粒度兜底
+    limit(request, "visitor-message-token", budget=30, window=60, identity=body.token)
+    limit(request, "visitor-message-ip", budget=120, window=60)
     visitor = _visitor_from_token(body.token)
     conversation = db.open_conversation(visitor["id"])
     message = await handle_visitor_message(
@@ -395,16 +459,38 @@ async def public_config_endpoint():
 async def conversations(
     status: str = Query(""),
     keyword: str = Query(""),
+    mine: bool = Query(False),
+    unread: bool = Query(False),
     limit: int = Query(60, ge=1, le=200),
     offset: int = Query(0, ge=0),
     agent: dict = Depends(current_agent),
 ):
-    rows = db.list_conversations(status or None, None, keyword, limit, offset)
+    visible_to = agent["id"] if agent["role"] != "admin" and mine else None
+    if agent["role"] != "admin" and not mine:
+        # 普通客服默认也不会看到他人名下的会话，避免越权浏览
+        visible_to = agent["id"]
+    rows = db.list_conversations(
+        status or None, None, keyword, limit, offset,
+        visible_to=visible_to, unread_only=unread,
+    )
     return {"conversations": rows}
 
 
+@app.get("/api/search")
+async def search(
+    q: str = Query("", min_length=1, max_length=100),
+    agent: dict = Depends(current_agent),
+):
+    hits = db.search_messages(q, limit=60)
+    if agent["role"] != "admin":
+        allowed = {c["id"] for c in db.list_conversations(
+            limit=500, visible_to=agent["id"])}
+        hits = [h for h in hits if h["conversation_id"] in allowed]
+    return {"query": q, "results": hits}
+
+
 @app.get("/api/conversations/export.csv")
-async def conversations_export(agent: dict = Depends(current_agent)):
+async def conversations_export(admin: dict = Depends(admin_only)):
     rows = db.q(
         "SELECT c.id, v.name AS visitor, a.display_name AS agent_name, c.status,"
         " c.source, c.created_at, c.accepted_at, c.closed_at, c.rating,"
@@ -447,8 +533,24 @@ async def conversation_detail(cid: int, agent: dict = Depends(current_agent)):
     detail = db.conversation_detail(cid)
     if not detail:
         raise HTTPException(status_code=404, detail="会话不存在")
+    if not _owns(detail, agent):
+        raise HTTPException(status_code=403, detail="该会话由其他客服接待，无权查看")
     db.mark_read(cid, "agent")
     return {"conversation": detail, "messages": db.list_messages(cid, 0, 500)}
+
+
+@app.patch("/api/conversations/{cid}/note")
+async def conversation_note(
+    cid: int, body: NoteIn, agent: dict = Depends(current_agent)
+):
+    detail = db.conversation_detail(cid)
+    if not detail:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if not _owns(detail, agent):
+        raise HTTPException(status_code=403, detail="无权修改该会话")
+    updated = db.set_conversation_note(cid, body.note.strip())
+    await hub.to_agents({"type": "conversation", "conversation": updated})
+    return {"conversation": updated}
 
 
 @app.get("/api/conversations/{cid}/messages")
@@ -486,21 +588,59 @@ async def conversation_accept(cid: int, agent: dict = Depends(current_agent)):
     await _system_note(cid, f"{agent['display_name']} 已接入会话")
     detail = db.conversation_detail(cid)
     await push_conversation(detail, "conversation:update")
+    db.audit("accept", agent, f"conversation:{cid}")
     return {"conversation": detail}
 
 
 @app.post("/api/conversations/{cid}/transfer")
-async def conversation_transfer(cid: int, body: TransferIn, agent: dict = Depends(current_agent)):
+async def conversation_transfer(
+    cid: int, body: TransferIn, request: Request,
+    agent: dict = Depends(current_agent),
+):
+    conversation = db.get_conversation(cid)
+    if not conversation:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if not _owns(conversation, agent):
+        raise HTTPException(status_code=403, detail="无权转接该会话")
+
+    # agent_id = 0 表示退回排队，等待任意在线客服接入
+    if body.agent_id == 0:
+        db.execute(
+            "UPDATE conversations SET agent_id = NULL, status = 'queued',"
+            " accepted_at = NULL WHERE id = ?",
+            (cid,),
+        )
+        await _system_note(cid, f"{agent['display_name']} 已将会话退回排队")
+        detail = db.conversation_detail(cid)
+        await push_conversation(detail, "conversation:update")
+        await hub.to_agents({"type": "conversation:new", "conversation": detail})
+        db.audit("transfer_queue", agent, f"conversation:{cid}", "", client_ip(request))
+        return {"conversation": detail}
+
     target = db.get_agent(body.agent_id)
     if not target:
         raise HTTPException(status_code=404, detail="目标坐席不存在")
-    if not db.get_conversation(cid):
-        raise HTTPException(status_code=404, detail="会话不存在")
+    if target["id"] == conversation["agent_id"]:
+        raise HTTPException(status_code=400, detail="该会话已由目标坐席接待")
+    if target["status"] not in ("online", "busy"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"{target['display_name']} 当前{db_status_text(target['status'])}，无法接收会话",
+        )
+
     db.transfer_conversation(cid, target["id"])
     await _system_note(cid, f"会话已转接给 {target['display_name']}")
     detail = db.conversation_detail(cid)
     await push_conversation(detail, "conversation:update")
+    db.audit(
+        "transfer", agent, f"conversation:{cid}",
+        f"-> {target['username']}", client_ip(request),
+    )
     return {"conversation": detail}
+
+
+def db_status_text(status: str) -> str:
+    return {"online": "在线", "busy": "忙碌", "offline": "离线"}.get(status, status)
 
 
 @app.post("/api/conversations/{cid}/close")
@@ -512,6 +652,7 @@ async def conversation_close(cid: int, agent: dict = Depends(current_agent)):
     await _system_note(cid, "会话已结束，感谢您的咨询")
     detail = db.conversation_detail(cid)
     await push_conversation(detail, "conversation:update")
+    db.audit("close", agent, f"conversation:{cid}")
     return {"conversation": detail}
 
 
@@ -540,6 +681,7 @@ async def settings_put(body: SettingsIn, admin: dict = Depends(admin_only)):
     for key, value in body.settings.items():
         if key in allowed:
             db.set_setting(key, str(value)[:1000])
+    db.audit("settings_update", admin, "settings", ",".join(sorted(body.settings)))
     return {"settings": db.all_settings()}
 
 
@@ -550,12 +692,22 @@ async def quick_replies(agent: dict = Depends(current_agent)):
 
 @app.post("/api/quick-replies")
 async def quick_reply_create(body: QuickReplyIn, agent: dict = Depends(current_agent)):
-    rid = db.add_quick_reply(body.title, body.content, None)
-    return {"quick_reply": db.q1("SELECT * FROM quick_replies WHERE id = ?", (rid,))}
+    if body.scope == "public" and agent["role"] != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可创建公共话术")
+    owner = None if body.scope == "public" else agent["id"]
+    rid = db.add_quick_reply(body.title.strip(), body.content.strip(), owner)
+    return {"quick_reply": db.get_quick_reply(rid)}
 
 
 @app.delete("/api/quick-replies/{rid}")
-async def quick_reply_delete(rid: int, admin: dict = Depends(admin_only)):
+async def quick_reply_delete(rid: int, agent: dict = Depends(current_agent)):
+    row = db.get_quick_reply(rid)
+    if not row:
+        raise HTTPException(status_code=404, detail="话术不存在")
+    if row["agent_id"] is not None and row["agent_id"] != agent["id"] and agent["role"] != "admin":
+        raise HTTPException(status_code=403, detail="只能删除自己的话术")
+    if row["agent_id"] is None and agent["role"] != "admin":
+        raise HTTPException(status_code=403, detail="公共话术需要管理员删除")
     db.delete_quick_reply(rid)
     return {"ok": True}
 
@@ -613,11 +765,99 @@ async def stats(agent: dict = Depends(current_agent), days: int = Query(7, ge=1,
     return data
 
 
+@app.get("/api/stats/agents")
+async def stats_agents(admin: dict = Depends(admin_only), days: int = Query(7, ge=1, le=90)):
+    return {"days": days, "agents": db.agent_performance(days)}
+
+
+@app.get("/api/stats/ratings")
+async def stats_ratings(admin: dict = Depends(admin_only), days: int = Query(30, ge=1, le=365)):
+    return db.rating_breakdown(days)
+
+
+# --------------------------------------------------------------------------- #
+# offline leads
+# --------------------------------------------------------------------------- #
+@app.post("/api/visitor/lead")
+async def visitor_lead(body: LeadIn, request: Request):
+    limit(request, "lead", budget=10, window=300)
+    visitor = db.get_visitor_by_token(body.token) if body.token else None
+    conversation = db.open_conversation(visitor["id"]) if visitor else None
+    lead = db.create_lead(
+        body.name, body.contact, body.content,
+        conversation["id"] if conversation else None,
+        visitor["id"] if visitor else None,
+    )
+    if conversation:
+        note = db.add_message(
+            conversation["id"], "system",
+            f"访客留言：{body.name} / {body.contact} / {body.content}",
+            sender_name="留言",
+        )
+        await push_message(note, db.conversation_detail(conversation["id"]))
+        await hub.to_agents({"type": "lead", "lead": lead})
+    db.audit("lead", None, f"lead:{lead['id']}", body.contact[:60], client_ip(request))
+    return {"ok": True, "lead": {"id": lead["id"]}}
+
+
+@app.get("/api/leads")
+async def leads_list(admin: dict = Depends(admin_only), status: str = Query("")):
+    return {"leads": db.list_leads(status or None)}
+
+
+@app.patch("/api/leads/{lead_id}")
+async def lead_update(lead_id: int, body: StatusIn, admin: dict = Depends(admin_only)):
+    if body.status not in ("new", "handled"):
+        raise HTTPException(status_code=400, detail="非法状态")
+    db.mark_lead(lead_id, body.status)
+    return {"ok": True}
+
+
+@app.get("/api/leads/export.csv")
+async def leads_export(admin: dict = Depends(admin_only)):
+    rows = db.list_leads(None, 5000)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["留言ID", "姓名", "联系方式", "留言内容", "状态", "会话ID", "提交时间"])
+    for r in rows:
+        writer.writerow([
+            r["id"], r["name"], r["contact"], r["content"],
+            "已处理" if r["status"] == "handled" else "待处理",
+            r["conversation_id"] or "", _fmt(r["created_at"]),
+        ])
+    return Response(
+        "\ufeff" + buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="leads.csv"'},
+    )
+
+
+@app.get("/api/audit")
+async def audit_list(admin: dict = Depends(admin_only), limit: int = Query(100, ge=1, le=500)):
+    return {"logs": db.list_audit(limit)}
+
+
+@app.get("/api/admin/backup")
+async def backup(admin: dict = Depends(admin_only)):
+    """Download a consistent snapshot of the SQLite database."""
+    if not config.DB_PATH.exists():
+        raise HTTPException(status_code=404, detail="数据库尚未初始化")
+    db.execute("PRAGMA wal_checkpoint(FULL)")
+    stamp = __import__("datetime").datetime.now().strftime("%Y%m%d-%H%M%S")
+    db.audit("backup", admin, "db", "", "")
+    return FileResponse(
+        config.DB_PATH,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="openkefu-{stamp}.db"'},
+    )
+
+
 # --------------------------------------------------------------------------- #
 # upload
 # --------------------------------------------------------------------------- #
 @app.post("/api/upload")
 async def upload(request: Request, token: str = Query("")):
+    limit(request, "upload", budget=30, window=60)
     agent_ok = bool(auth.read_token(token, request.app.state.secret))
     visitor_ok = bool(db.get_visitor_by_token(token))
     if not (agent_ok or visitor_ok):
@@ -691,7 +931,7 @@ async def _maybe_auto_reply(conversation: dict, text: str) -> None:
 
     # Nobody is online: make sure the visitor knows they can leave a message,
     # even when a keyword rule already answered.
-    if hub.online_agent_ids():
+    if db.q1("SELECT COUNT(*) AS n FROM agents WHERE status IN ('online','busy')")["n"]:
         return
 
     offline = db.get_setting("offline_message", "")

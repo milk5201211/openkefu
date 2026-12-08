@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-2f6bff.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](https://www.python.org/)
 [![Stack](https://img.shields.io/badge/stack-FastAPI%20%2B%20SQLite-0f9d58.svg)](#技术架构)
-[![Tests](https://img.shields.io/badge/tests-12%20passed-brightgreen.svg)](tests/test_api.py)
+[![Tests](https://img.shields.io/badge/tests-18%20passed-brightgreen.svg)](tests/test_api.py)
 
 ![首页](docs/screenshots/home.png)
 
@@ -35,10 +35,11 @@
 
 | 模块 | 能力 |
 | --- | --- |
-| 访客端 | 免登录匿名会话、文字与图片消息、历史消息、输入状态提示、断线自动重连、满意度评价、移动端适配 |
-| 客服工作台 | 会话排队与自动分配、未读计数、快捷回复、转接、结束会话、在线/忙碌/离线状态、访客来源与设备信息 |
-| 管理后台 | 坐席账号与角色、关键词自动回复、快捷话术、会话检索、CSV 导出、响应时长与满意度统计、站点配置 |
-| 实时链路 | WebSocket 双向推送、25s 心跳、指数退避重连、`client_msg_id` 幂等去重 |
+| 访客端 | 免登录匿名会话、文字与图片消息、历史消息、输入状态提示、断线自动重连、满意度评价、非工作时间/无人在线留言、图片预览、移动端适配 |
+| 客服工作台 | 会话排队与自动分配、我的/全部视图、未读筛选、快捷回复（个人/公共）、转接（仅在线坐席，可退回队列）、结束会话、会话备注、在线/忙碌/离线状态、访客来源与设备信息 |
+| 管理后台 | 坐席账号与角色、关键词自动回复、快捷话术、会话与消息检索、CSV 导出、坐席绩效与满意度明细、留言跟进、审计日志、数据库备份、站点配置 |
+| 实时链路 | WebSocket 双向推送、25s 心跳、指数退避重连、`client_msg_id` 幂等去重、新会话实时提醒 |
+| 安全防护 | PBKDF2 密码哈希、HMAC 令牌、会话归属校验、上传类型校验、按访客令牌/IP 的滑动窗口限流、关键操作审计 |
 | 接入方式 | 一行 `script` 悬浮组件、iframe 独立页、直接调用 REST API |
 
 会话状态机：`queued（排队）→ active（进行中）→ closed（已结束）`。访客结束会话后可再次发起，系统自动开新会话。
@@ -190,8 +191,10 @@ openkefu/
 | `conversations` | 会话 | `status`、`agent_id`、`unread_agent/visitor`、`rating` |
 | `messages` | 消息 | `sender_type`(visitor/agent/bot/system)、`kind`、`client_msg_id` |
 | `settings` | 站点配置 | `key` / `value` |
-| `quick_replies` | 快捷话术 | `title` / `content` |
+| `quick_replies` | 快捷话术 | `title` / `content`、`agent_id`（NULL 为公共） |
 | `auto_replies` | 关键词规则 | `keyword`、`match_type`、`enabled` |
+| `leads` | 离线留言 | `name`、`contact`、`content`、`status` |
+| `audit_logs` | 操作审计 | `agent_id`、`action`、`detail`、`ip` |
 
 ## API 一览
 
@@ -214,6 +217,14 @@ openkefu/
 | GET/POST/PATCH/DELETE | `/api/auto-replies` | 自动回复规则（管理员） |
 | GET/POST/DELETE | `/api/quick-replies` | 快捷话术 |
 | GET | `/api/stats/overview?days=7` | 会话量、消息量、首响、满意度、趋势 |
+| GET | `/api/stats/agents` / `/api/stats/ratings` | 坐席绩效 / 满意度明细（管理员） |
+| GET | `/api/search?q=…` | 搜索当前角色可见的消息 |
+| POST | `/api/visitor/lead` | 提交离线留言 |
+| GET/PATCH | `/api/leads` `/api/leads/{id}` | 留言列表与跟进状态（管理员） |
+| GET | `/api/leads/export.csv` | 导出留言（管理员） |
+| PATCH | `/api/conversations/{id}/note` | 保存会话备注 |
+| GET | `/api/audit?limit=…` | 操作审计（管理员） |
+| GET | `/api/admin/backup` | 下载 SQLite 一致性备份（管理员） |
 | POST | `/api/upload?token=…` | 图片上传（≤5MB） |
 | WS | `/ws/agent?token=…` | 工作台实时通道 |
 | WS | `/ws/visitor?token=…&conversation_id=…` | 访客实时通道 |
@@ -222,22 +233,22 @@ openkefu/
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q                    # 12 个接口级用例
+pytest -q                    # 18 个接口级用例
 ```
 
 对已运行的实例做真实链路冒烟（含 WebSocket 之外的完整业务流程）：
 
 ```bash
 python scripts/smoke_test.py http://127.0.0.1:8000
-# 结果：33 通过 / 0 失败
+# 结果：53 通过 / 0 失败
 ```
 
 ## 部署与安全建议
 
 1. **反向代理 + HTTPS**：Nginx/Caddy 终止 TLS 并转发 WebSocket（`Upgrade`/`Connection` 头），`wss://` 才能正常握手。
 2. **改掉初始密码**：登录后台后立即在「系统设置 → 修改我的密码」更新，并删除或改名默认 `kefu01`。
-3. **数据备份**：备份 `data/` 目录即可（SQLite 已启用 WAL）。线上建议定时 `sqlite3 openkefu.db ".backup"`。
-4. **限流与风控**：当前未内置 IP 限流，公网部署建议在网关层对 `/api/visitor/message`、`/api/upload` 做频率限制。
+3. **数据备份**：备份 `data/` 目录即可（SQLite 已启用 WAL），也可在后台下载一致性备份。线上建议定时 `sqlite3 openkefu.db ".backup"`。
+4. **限流与风控**：内置内存滑动窗口限流（访客消息按令牌 + IP、登录与上传按 IP）。多进程部署需改为 Redis 共享计数，并在网关层再做一层限制。
 5. **多副本**：单进程模型下，多副本需要把 `hub.py` 的扇出改为 Redis pub/sub，并把 SQLite 换成 PostgreSQL。
 
 Nginx 参考片段：
@@ -257,8 +268,10 @@ location / {
 
 - [x] 访客/客服/管理三端 + WebSocket 实时消息
 - [x] 自动分配、转接、结束、评价、CSV 导出
-- [x] 关键词自动回复、快捷话术、站点配置
-- [ ] 访客黑名单与 IP 限流
+- [x] 关键词自动回复、个人/公共快捷话术、站点配置
+- [x] 离线留言、坐席绩效、满意度明细、审计与备份
+- [x] 基础限流、会话权限隔离、桌面与移动端适配
+- [ ] 访客黑名单
 - [ ] 多渠道接入（微信公众号、企业微信、邮件）
 - [ ] 大模型接入（知识库问答、回复草稿）
 - [ ] PostgreSQL / Redis 适配，支持多副本

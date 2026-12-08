@@ -46,12 +46,15 @@
       <h2>会话</h2>
       <div class="search-row">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input type="search" id="search" placeholder="搜索访客 / 会话 ID">
+        <input type="search" id="search" placeholder="搜索访客 / 会话 ID / 消息内容">
       </div>
       <div class="tabs" id="tabs">
         <button data-status="active" class="active">进行中 <span class="count" id="cActive">0</span></button>
         <button data-status="queued">排队 <span class="count" id="cQueued">0</span></button>
         <button data-status="closed">已结束 <span class="count" id="cClosed">0</span></button>
+      </div>
+      <div class="quick-filters">
+        <button class="chip" id="chipUnread" aria-pressed="false">只看未读</button>
       </div>
     </div>
     <div class="conv-list" id="convList"></div>
@@ -59,6 +62,7 @@
 
   <section class="col-chat">
     <div class="chat-top" id="chatTop">
+      <button class="btn ghost sm only-narrow" id="btnBack" aria-label="返回会话列表">← 列表</button>
       <div class="who">
         <div class="avatar" id="curAvatar" style="background:#94a3b8">?</div>
         <div>
@@ -76,7 +80,8 @@
 
     <div class="agent-composer" id="composer" hidden>
       <div class="qr-panel" id="qrPanel">
-        <div class="qr-head"><span>快捷回复</span><span>点击插入</span></div>
+        <div class="qr-head"><span>快捷回复</span>
+          <button class="link-btn" id="btnQrManage">管理</button></div>
         <div id="qrList"></div>
       </div>
       <div class="composer-inner">

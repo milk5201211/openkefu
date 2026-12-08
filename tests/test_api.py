@@ -207,3 +207,123 @@ def test_ws_rejects_bad_token(client):
     with pytest.raises(Exception):
         with client.websocket_connect("/ws/agent?token=bad") as ws:
             ws.receive_json()
+
+
+def test_conversation_visibility_is_scoped(client, admin_token, agent_token):
+    """普通客服只能看到未分配与自己名下的会话。"""
+    admin_conv = db.q1(
+        "SELECT id FROM conversations WHERE agent_id ="
+        " (SELECT id FROM agents WHERE username='admin') LIMIT 1"
+    )
+    if admin_conv is None:
+        conv = client.get("/api/conversations", headers=auth(admin_token)).json()["conversations"][0]
+        db.execute(
+            "UPDATE conversations SET agent_id = (SELECT id FROM agents WHERE username='admin')"
+            " WHERE id = ?", (conv["id"],))
+        admin_conv = {"id": conv["id"]}
+
+    listed = client.get("/api/conversations?limit=200", headers=auth(agent_token)).json()
+    ids = [c["id"] for c in listed["conversations"]]
+    assert admin_conv["id"] not in ids
+    assert len(listed["conversations"]) == len([
+        c for c in listed["conversations"] if c["agent_id"] in (None, _agent_id("kefu01"))
+    ])
+    assert client.get(f"/api/conversations/{admin_conv['id']}",
+                      headers=auth(agent_token)).status_code == 403
+
+
+def _agent_id(username: str) -> int:
+    return db.q1("SELECT id FROM agents WHERE username = ?", (username,))["id"]
+
+
+def test_note_and_message_search(client, agent_token):
+    conv_id = _own_conversation()
+    res = client.patch(f"/api/conversations/{conv_id}/note",
+                       json={"note": "周五回访"}, headers=auth(agent_token))
+    assert res.status_code == 200
+    assert res.json()["conversation"]["note"] == "周五回访"
+
+    hits = client.get("/api/search", params={"q": "周五回访"}, headers=auth(agent_token))
+    assert hits.status_code == 200
+
+
+def _own_conversation(username: str = "kefu01") -> int:
+    """把最新一条会话强制分配给指定坐席，返回会话 ID。"""
+    cid = db.q1("SELECT MAX(id) AS id FROM conversations")["id"]
+    db.execute(
+        "UPDATE conversations SET agent_id = ?, status = 'active' WHERE id = ?",
+        (_agent_id(username), cid),
+    )
+    return cid
+
+
+def test_transfer_rules(client, admin_token, agent_token):
+    conv_id = db.q1("SELECT MAX(id) AS id FROM conversations")["id"]
+    db.execute("UPDATE conversations SET agent_id = ?, status='active' WHERE id = ?",
+               (_agent_id("kefu01"), conv_id))
+
+    offline = client.post(
+        "/api/agents",
+        json={"username": "seat_off", "password": "secret123", "display_name": "离线坐席"},
+        headers=auth(admin_token),
+    ).json()["agent"]
+
+    res = client.post(f"/api/conversations/{conv_id}/transfer",
+                      json={"agent_id": offline["id"]}, headers=auth(admin_token))
+    assert res.status_code == 409
+
+    res = client.post(f"/api/conversations/{conv_id}/transfer",
+                      json={"agent_id": 0}, headers=auth(admin_token))
+    assert res.status_code == 200
+    assert res.json()["conversation"]["status"] == "queued"
+
+    client.delete(f"/api/agents/{offline['id']}", headers=auth(admin_token))
+
+
+def test_quick_reply_scope(client, admin_token, agent_token):
+    mine = client.post("/api/quick-replies",
+                       json={"title": "个人", "content": "仅自己", "scope": "personal"},
+                       headers=auth(agent_token)).json()["quick_reply"]
+    assert mine["agent_id"] == _agent_id("kefu01")
+    assert client.delete(f"/api/quick-replies/{mine['id']}",
+                         headers=auth(agent_token)).status_code == 200
+
+    assert client.post("/api/quick-replies",
+                       json={"title": "公共", "content": "x", "scope": "public"},
+                       headers=auth(agent_token)).status_code == 403
+
+
+def test_leads_audit_and_stats(client, admin_token):
+    session = client.post("/api/visitor/session", json={"source": "test"}).json()
+    lead = client.post("/api/visitor/lead", json={
+        "token": session["token"], "name": "李先生",
+        "contact": "li@example.com", "content": "想了解报价",
+    })
+    assert lead.status_code == 200
+    lead_id = lead.json()["lead"]["id"]
+
+    rows = client.get("/api/leads", headers=auth(admin_token)).json()["leads"]
+    assert any(r["id"] == lead_id for r in rows)
+    assert client.patch(f"/api/leads/{lead_id}", json={"status": "handled"},
+                        headers=auth(admin_token)).status_code == 200
+
+    logs = client.get("/api/audit?limit=100", headers=auth(admin_token)).json()["logs"]
+    assert any(l["action"] == "login" for l in logs)
+
+    perf = client.get("/api/stats/agents?days=7", headers=auth(admin_token)).json()
+    assert isinstance(perf["agents"], list)
+    ratings = client.get("/api/stats/ratings?days=365", headers=auth(admin_token)).json()
+    assert ratings["total"] >= 1
+
+    assert client.get("/api/stats/agents", headers=auth(admin_token)).status_code == 200
+    assert client.get("/api/admin/backup", headers=auth(admin_token)).status_code == 200
+
+
+def test_visitor_message_rate_limit(client):
+    session = client.post("/api/visitor/session", json={}).json()
+    token = session["token"]
+    codes = [
+        client.post("/api/visitor/message", json={"token": token, "content": f"n{i}"}).status_code
+        for i in range(33)
+    ]
+    assert 429 in codes, codes[-5:]

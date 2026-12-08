@@ -54,6 +54,7 @@
       render();
     });
     render();
+    loadLeadBadge();
   }
 
   /* ---------------- router ---------------- */
@@ -61,9 +62,13 @@
     const views = {
       overview: renderOverview,
       conversations: renderConversations,
+      leads: renderLeads,
       agents: renderAgents,
+      performance: renderPerformance,
+      ratings: renderRatings,
       auto: renderAutoReplies,
       quick: renderQuickReplies,
+      audit: renderAudit,
       settings: renderSettings,
     };
     (views[state.view] || renderOverview)();
@@ -162,7 +167,7 @@
       '<option value="active"' + (status === "active" ? " selected" : "") + ">进行中</option>" +
       '<option value="queued"' + (status === "queued" ? " selected" : "") + ">排队中</option>" +
       '<option value="closed"' + (status === "closed" ? " selected" : "") + ">已结束</option></select>" +
-      '<input type="search" id="fKeyword" placeholder="搜索访客昵称" value="' + App.esc(keyword) + '">' +
+      '<input type="search" id="fKeyword" placeholder="搜索访客 / 会话 ID / 消息内容" value="' + App.esc(keyword) + '">' +
       '<button class="btn sm" id="btnFilter">筛选</button></div>' +
       '<span class="muted small" id="listCount"></span></div><div id="convTable"></div></div>';
 
@@ -182,7 +187,178 @@
     await load();
   }
 
-  /* ---------------- agents ---------------- */
+  /* ---------------- leads ---------------- */
+  async function renderLeads(status) {
+    status = status || "";
+    root().innerHTML = head("访客留言", "客服离线或非工作时间收集的联系方式，及时跟进避免流失",
+      '<a class="btn" href="/api/leads/export.csv">导出 CSV</a>') +
+      '<div class="panel"><div class="panel-head"><div class="filter-row">' +
+      '<select id="lStatus"><option value="">全部状态</option>' +
+      '<option value="new"' + (status === "new" ? " selected" : "") + ">待处理</option>" +
+      '<option value="handled"' + (status === "handled" ? " selected" : "") + ">已处理</option></select>" +
+      '<button class="btn sm" id="btnLeadFilter">筛选</button></div>' +
+      '<span class="muted small" id="leadCount"></span></div><div id="leadTable"></div></div>';
+
+    const load = async () => {
+      try {
+        const data = await App.api("/api/leads" + (status ? "?status=" + status : ""));
+        const rows = data.leads || [];
+        $("leadCount").textContent = "共 " + rows.length + " 条";
+        $("leadTable").innerHTML = rows.length
+          ? '<table class="grid"><thead><tr><th>ID</th><th>姓名</th><th>联系方式</th>' +
+            "<th>留言内容</th><th>状态</th><th>时间</th><th></th></tr></thead><tbody>" +
+            rows.map((l) =>
+              '<tr><td class="num">' + l.id + "</td><td>" + App.esc(l.name) +
+              '</td><td class="num">' + App.esc(l.contact) +
+              '</td><td class="muted">' + App.esc(shorten(l.content, 40)) + "</td><td>" +
+              (l.status === "handled" ? '<span class="badge ok">已处理</span>'
+                : '<span class="badge warn">待处理</span>') +
+              '</td><td class="num">' + App.fmtDateTime(l.created_at) +
+              '</td><td class="table-actions">' +
+              (l.status === "handled" ? "" :
+                '<button class="btn sm" data-lead="' + l.id + '">标记已处理</button>') +
+              "</td></tr>").join("") + "</tbody></table>"
+          : '<div class="empty">暂无留言</div>';
+
+        $("leadTable").querySelectorAll("[data-lead]").forEach((btn) =>
+          btn.addEventListener("click", async () => {
+            try {
+              await App.api("/api/leads/" + btn.dataset.lead, {
+                method: "PATCH", body: { status: "handled" },
+              });
+              App.toast("已标记处理", "ok");
+              load();
+              loadLeadBadge();
+            } catch (err) { App.toast(err.message, "err"); }
+          }));
+      } catch (err) { showError(err); }
+    };
+    $("btnLeadFilter").addEventListener("click", () => renderLeads($("lStatus").value));
+    $("lStatus").addEventListener("change", () => renderLeads($("lStatus").value));
+    await load();
+  }
+
+  async function loadLeadBadge() {
+    try {
+      const data = await App.api("/api/leads?status=new");
+      const n = (data.leads || []).length;
+      const badge = $("navLeadBadge");
+      if (!badge) return;
+      badge.hidden = !n;
+      badge.textContent = n > 99 ? "99+" : String(n);
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ---------------- performance ---------------- */
+  async function renderPerformance() {
+    root().innerHTML = head("坐席绩效", "按接待量、响应速度与满意度对比团队表现") +
+      '<div class="panel"><div class="panel-head"><h2>近 7 天</h2>' +
+      '<div class="filter-row"><select id="pDays">' +
+      '<option value="7">近 7 天</option><option value="30">近 30 天</option>' +
+      '<option value="90">近 90 天</option></select></div></div><div id="perfTable"></div></div>';
+
+    const load = async () => {
+      try {
+        const days = $("pDays").value;
+        const data = await App.api("/api/stats/agents?days=" + days);
+        const rows = data.agents || [];
+        const maxMsg = Math.max(1, ...rows.map((r) => r.messages));
+        $("perfTable").innerHTML =
+          '<table class="grid"><thead><tr><th>坐席</th><th>状态</th><th>接待会话</th>' +
+          "<th>已结束</th><th>发出消息</th><th>平均首次响应</th><th>满意度</th></tr></thead><tbody>" +
+          rows.map((r) =>
+            "<tr><td><span class=\"avatar\" style=\"width:26px;height:26px;font-size:11px;" +
+            "display:inline-grid;vertical-align:middle;background:" + (r.color || "#2563eb") + '">' +
+            App.esc(App.initials(r.display_name)) + "</span> " + App.esc(r.display_name) +
+            '</td><td><span class="dot ' + (r.status === "online" ? "on" : r.status === "busy" ? "busy" : "off") +
+            '"></span> ' + App.statusText(r.status) +
+            '</td><td class="num">' + r.conversations + '</td><td class="num">' + r.closed +
+            '</td><td class="num">' + r.messages +
+            (r.messages ? '<div class="spark"><i style="width:' +
+              Math.round((r.messages / maxMsg) * 100) + '%"></i></div>' : "") +
+            "</td><td class=\"num\">" +
+            (r.avg_first_response === null || r.avg_first_response === undefined
+              ? '<span class="muted">暂无样本</span>'
+              : (r.avg_first_response < 1 ? "&lt;1 秒" : r.avg_first_response + " 秒") +
+                ' <span class="muted small">(' + r.response_samples + ")</span>") +
+            '</td><td class="num">' + (r.avg_rating ? "★ " + r.avg_rating.toFixed(1) +
+              ' <span class="muted small">(' + r.rating_count + ")</span>" : "—") +
+            "</td></tr>").join("") + "</tbody></table>";
+      } catch (err) { showError(err); }
+    };
+    $("pDays").addEventListener("change", load);
+    await load();
+  }
+
+  /* ---------------- ratings ---------------- */
+  async function renderRatings() {
+    root().innerHTML = head("满意度", "评价分布与具体反馈，用于定位服务短板") +
+      '<div class="panel"><div class="panel-head"><h2>评价分布</h2>' +
+      '<div class="filter-row"><select id="rDays">' +
+      '<option value="30">近 30 天</option><option value="90">近 90 天</option>' +
+      '<option value="365">近一年</option></select></div></div>' +
+      '<div class="panel-body" id="ratingBody"></div></div>' +
+      '<div class="panel"><div class="panel-head"><h2>最新评价</h2></div><div id="ratingTable"></div></div>';
+
+    const load = async () => {
+      try {
+        const data = await App.api("/api/stats/ratings?days=" + $("rDays").value);
+        const dist = data.distribution || {};
+        const max = Math.max(1, ...Object.values(dist));
+        $("ratingBody").innerHTML =
+          '<div class="rating-summary"><div class="score">' + (data.avg || "—") +
+          '<small> / 5</small></div><div class="muted small">共 ' + data.total + " 条评价</div></div>" +
+          [5, 4, 3, 2, 1].map((star) =>
+            '<div class="dist-row"><span class="star-label">' + star + " 星</span>" +
+            '<div class="dist-bar"><i style="width:' + Math.round(((dist[String(star)] || 0) / max) * 100) +
+            '%"></i></div><span class="num">' + (dist[String(star)] || 0) + "</span></div>").join("");
+
+        const rows = data.recent || [];
+        $("ratingTable").innerHTML = rows.length
+          ? '<table class="grid"><thead><tr><th>会话</th><th>访客</th><th>客服</th>' +
+            "<th>评分</th><th>评价内容</th><th>时间</th></tr></thead><tbody>" +
+            rows.map((r) =>
+              '<tr><td class="num">#' + r.id + "</td><td>" + App.esc(r.visitor_name || "") +
+              '</td><td>' + App.esc(r.agent_name || "—") +
+              '</td><td><span class="rating-stars">' + "★".repeat(r.rating) + "</span> " + r.rating +
+              '</td><td class="muted">' + App.esc(r.rating_comment || "—") +
+              '</td><td class="num">' + App.fmtDateTime(r.closed_at || r.created_at) +
+              "</td></tr>").join("") + "</tbody></table>"
+          : '<div class="empty">暂无评价</div>';
+      } catch (err) { showError(err); }
+    };
+    $("rDays").addEventListener("change", load);
+    await load();
+  }
+
+  /* ---------------- audit ---------------- */
+  async function renderAudit() {
+    root().innerHTML = head("操作日志", "登录、转接、结束、账号与配置变更的审计轨迹") +
+      '<div class="panel"><div class="panel-head"><h2>最近 200 条</h2></div><div id="auditTable"></div></div>';
+    try {
+      const data = await App.api("/api/audit?limit=200");
+      const rows = data.logs || [];
+      const LABEL = {
+        login: "登录", login_failed: "登录失败", accept: "接入会话", close: "结束会话",
+        transfer: "转接会话", transfer_queue: "退回排队", agent_create: "新增坐席",
+        agent_update: "修改坐席", agent_delete: "删除坐席", settings_update: "修改设置",
+        lead: "访客留言", backup: "数据备份",
+      };
+      $("auditTable").innerHTML = rows.length
+        ? '<table class="grid"><thead><tr><th>时间</th><th>操作人</th><th>动作</th>' +
+          "<th>对象</th><th>详情</th><th>IP</th></tr></thead><tbody>" +
+          rows.map((r) =>
+            '<tr><td class="num">' + App.fmtDateTime(r.created_at) + "</td><td>" +
+            App.esc(r.actor || "—") + "</td><td>" + App.esc(LABEL[r.action] || r.action) +
+            '</td><td class="num">' + App.esc(r.target || "—") +
+            '</td><td class="muted">' + App.esc(shorten(r.detail || "", 40)) +
+            '</td><td class="num">' + App.esc(r.ip || "—") + "</td></tr>").join("") +
+          "</tbody></table>"
+        : '<div class="empty">暂无日志</div>';
+    } catch (err) { showError(err); }
+  }
+
+
   async function renderAgents() {
     root().innerHTML = head("坐席管理", "创建客服账号、调整角色与在线状态",
       '<button class="btn primary" id="btnAddAgent">新增坐席</button>') +
@@ -336,10 +512,12 @@
 
   /* ---------------- quick replies ---------------- */
   async function renderQuickReplies() {
-    root().innerHTML = head("快捷回复", "客服工作台可一键插入的高频话术") +
+    root().innerHTML = head("快捷回复", "客服工作台可一键插入的高频话术，可设为公共或指定坐席个人使用") +
       '<div class="panel"><div class="panel-head"><h2>新增话术</h2></div><div class="panel-body">' +
       '<div class="filter-row"><input type="text" id="qTitle" placeholder="标题，如：问候语" style="min-width:150px">' +
       '<input type="text" id="qContent" placeholder="话术内容" style="flex:1;min-width:240px">' +
+      '<select id="qScope"><option value="public">公共话术</option>' +
+      '<option value="personal">我的个人话术</option></select>' +
       '<button class="btn primary sm" id="btnAddQuick">添加</button></div></div></div>' +
       '<div class="panel"><div class="panel-head"><h2>话术列表</h2></div><div id="quickTable"></div></div>';
 
@@ -348,7 +526,10 @@
       const content = $("qContent").value.trim();
       if (!title || !content) return App.toast("请填写标题与内容", "err");
       try {
-        await App.api("/api/quick-replies", { method: "POST", body: { title, content } });
+        await App.api("/api/quick-replies", {
+          method: "POST",
+          body: { title, content, scope: $("qScope").value },
+        });
         $("qTitle").value = ""; $("qContent").value = "";
         App.toast("已添加", "ok");
         loadQuick();
@@ -363,9 +544,12 @@
       const data = await App.api("/api/quick-replies");
       const rows = data.quick_replies || [];
       $("quickTable").innerHTML = rows.length
-        ? '<table class="grid"><thead><tr><th>标题</th><th>内容</th><th></th></tr></thead><tbody>' +
+        ? '<table class="grid"><thead><tr><th>标题</th><th>内容</th><th>归属</th><th></th></tr></thead><tbody>' +
           rows.map((r) =>
             "<tr><td>" + App.esc(r.title) + '</td><td class="muted">' + App.esc(r.content) +
+            '</td><td><span class="badge ' + (r.agent_id ? "blue" : "gray") + '">' +
+            (r.agent_id ? "个人" : "公共") + "</span>" +
+            (r.owner_name ? ' <span class="muted small">' + App.esc(r.owner_name) + "</span>" : "") +
             '</td><td class="table-actions"><button class="btn danger sm" data-remove="' + r.id +
             '">删除</button></td></tr>').join("") + "</tbody></table>"
         : '<div class="empty">暂无话术</div>';
@@ -393,7 +577,7 @@
         '<div class="panel"><div class="panel-head"><h2>站点信息</h2></div><div class="panel-body">' +
         '<div class="form-grid">' +
         field("site_name", "站点名称", s.site_name) +
-        field("work_hours", "服务时间", s.work_hours, "如 09:00-18:00") +
+        field("work_hours", "服务时间", s.work_hours, "如 09:00-18:00，留空表示 7×24 小时") +
         field("bot_name", "机器人名称", s.bot_name) +
         field("accent_color", "主题色", s.accent_color, "#2563eb") +
         '<div class="full">' + area("welcome_message", "欢迎语", s.welcome_message) + "</div>" +
@@ -411,6 +595,11 @@
         '<div class="filter-row"><input type="password" id="newPass" placeholder="新密码，至少 6 位" style="min-width:220px">' +
         '<input type="password" id="newPass2" placeholder="再次输入" style="min-width:220px">' +
         '<button class="btn" id="btnChangePass">更新密码</button></div></div></div>' +
+        '<div class="panel"><div class="panel-head"><h2>数据维护</h2></div><div class="panel-body">' +
+        '<p class="muted small" style="margin:0 0 12px">备份文件为 SQLite 一致快照，可直接用于迁移或恢复。' +
+        '恢复方式：停止服务后用备份覆盖 <code>data/openkefu.db</code> 再启动。</p>' +
+        '<a class="btn" href="/api/admin/backup">下载数据库备份</a>' +
+        "</div></div>" +
         '<div class="filter-row"><button class="btn primary" id="btnSaveSettings">保存设置</button>' +
         '<button class="btn ghost" id="btnReload">还原</button></div>';
 

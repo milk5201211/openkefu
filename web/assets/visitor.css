@@ -212,3 +212,36 @@ body.embed .chat-shell {
     border: none;
   }
 }
+
+/* ---------- offline lead card ---------- */
+.lead-card input,
+.lead-card textarea {
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+}
+.lead-card input:focus,
+.lead-card textarea:focus {
+  outline: none; border-color: var(--accent); background: var(--surface);
+}
+.lead-card textarea { min-height: 56px; resize: none; }
+
+/* ---------- image lightbox ---------- */
+.lightbox {
+  position: fixed; inset: 0; z-index: 999;
+  background: rgba(15, 23, 42, .82);
+  display: grid; place-items: center;
+  padding: 24px; cursor: zoom-out;
+  animation: fadeIn .15s ease;
+}
+.lightbox img {
+  max-width: 100%; max-height: 100%;
+  border-radius: 12px; box-shadow: 0 30px 80px rgba(0, 0, 0, .4);
+}
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
