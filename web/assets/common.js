@@ -29,6 +29,28 @@ window.App = (function () {
     return data;
   }
 
+  async function download(path, filename) {
+    const headers = {};
+    if (state.token) headers.Authorization = "Bearer " + state.token;
+    const res = await fetch(path, { headers });
+    if (!res.ok) {
+      const err = new Error("下载失败 (" + res.status + ")");
+      err.status = res.status;
+      throw err;
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get("Content-Disposition") || "";
+    const match = /filename="?([^";]+)"?/i.exec(disposition);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || (match ? match[1] : "download");
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
   function setToken(token) {
     state.token = token || "";
     if (token) localStorage.setItem(TOKEN_KEY, token);
@@ -178,7 +200,7 @@ window.App = (function () {
   }
 
   return {
-    api, setToken, get token() { return state.token; },
+    api, download, setToken, get token() { return state.token; },
     toast, esc, fmtTime, fmtDateTime, timeAgo, initials, colorFor, statusText,
     openModal, closeModal, connect, wsUrl,
   };

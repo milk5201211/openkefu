@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-2f6bff.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](https://www.python.org/)
 [![Stack](https://img.shields.io/badge/stack-FastAPI%20%2B%20SQLite-0f9d58.svg)](#技术架构)
-[![Tests](https://img.shields.io/badge/tests-18%20passed-brightgreen.svg)](tests/test_api.py)
+[![Tests](https://img.shields.io/badge/tests-22%20passed-brightgreen.svg)](tests/test_api.py)
 
 ![首页](docs/screenshots/home.png)
 
@@ -37,7 +37,7 @@
 | --- | --- |
 | 访客端 | 免登录匿名会话、文字与图片消息、历史消息、输入状态提示、断线自动重连、满意度评价、非工作时间/无人在线留言、图片预览、移动端适配 |
 | 客服工作台 | 会话排队与自动分配、我的/全部视图、未读筛选、快捷回复（个人/公共）、转接（仅在线坐席，可退回队列）、结束会话、会话备注、在线/忙碌/离线状态、访客来源与设备信息 |
-| 管理后台 | 坐席账号与角色、关键词自动回复、快捷话术、会话与消息检索、CSV 导出、坐席绩效与满意度明细、留言跟进、审计日志、数据库备份、站点配置 |
+| 管理后台 | 坐席账号与角色、关键词自动回复增删改、公共/个人快捷话术增删改、会话与消息检索、会话备注编辑、CSV 导出、坐席绩效与满意度明细、留言跟进备注与重新打开、审计日志、数据库备份、站点配置、退出登录 |
 | 实时链路 | WebSocket 双向推送、25s 心跳、指数退避重连、`client_msg_id` 幂等去重、新会话实时提醒 |
 | 安全防护 | PBKDF2 密码哈希、HMAC 令牌、会话归属校验、上传类型校验、按访客令牌/IP 的滑动窗口限流、关键操作审计 |
 | 接入方式 | 一行 `script` 悬浮组件、iframe 独立页、直接调用 REST API |
@@ -215,12 +215,12 @@ openkefu/
 | GET | `/api/conversations/export.csv` | 导出会话记录 |
 | GET/POST/PATCH/DELETE | `/api/agents` `/api/agents/{id}` | 坐席管理（管理员） |
 | GET/POST/PATCH/DELETE | `/api/auto-replies` | 自动回复规则（管理员） |
-| GET/POST/DELETE | `/api/quick-replies` | 快捷话术 |
+| GET/POST/PATCH/DELETE | `/api/quick-replies` | 快捷话术（含编辑） |
 | GET | `/api/stats/overview?days=7` | 会话量、消息量、首响、满意度、趋势 |
 | GET | `/api/stats/agents` / `/api/stats/ratings` | 坐席绩效 / 满意度明细（管理员） |
 | GET | `/api/search?q=…` | 搜索当前角色可见的消息 |
 | POST | `/api/visitor/lead` | 提交离线留言 |
-| GET/PATCH | `/api/leads` `/api/leads/{id}` | 留言列表与跟进状态（管理员） |
+| GET/PATCH | `/api/leads` `/api/leads/{id}` | 留言列表、跟进备注与处理状态（管理员） |
 | GET | `/api/leads/export.csv` | 导出留言（管理员） |
 | PATCH | `/api/conversations/{id}/note` | 保存会话备注 |
 | GET | `/api/audit?limit=…` | 操作审计（管理员） |
@@ -233,7 +233,7 @@ openkefu/
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q                    # 18 个接口级用例
+pytest -q                    # 22 个接口级用例
 ```
 
 对已运行的实例做真实链路冒烟（含 WebSocket 之外的完整业务流程）：

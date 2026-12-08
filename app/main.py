@@ -56,7 +56,7 @@ async def lifespan(app: FastAPI):
         loop.set_exception_handler(previous)
 
 
-app = FastAPI(title="OpenKefu", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="OpenKefu", version="1.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -223,6 +223,11 @@ class StatusIn(BaseModel):
     status: str
 
 
+class LeadUpdateIn(BaseModel):
+    status: str
+    note: str = Field(default="", max_length=2000)
+
+
 class ProfileIn(BaseModel):
     display_name: str | None = None
     status: str | None = None
@@ -246,6 +251,12 @@ class QuickReplyIn(BaseModel):
     title: str = Field(min_length=1, max_length=64)
     content: str = Field(min_length=1, max_length=2000)
     scope: str = "personal"          # personal | public
+
+
+class QuickReplyPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=64)
+    content: str | None = Field(default=None, min_length=1, max_length=2000)
+    scope: str | None = None
 
 
 class AutoReplyIn(BaseModel):
@@ -296,8 +307,9 @@ async def me(agent: dict = Depends(current_agent)):
 
 
 @app.post("/api/auth/logout")
-async def logout(response: Response, agent: dict = Depends(current_agent)):
+async def logout(request: Request, response: Response, agent: dict = Depends(current_agent)):
     db.update_agent(agent["id"], status="offline")
+    db.audit("logout", agent, "", "", client_ip(request))
     response.delete_cookie("kefu_token")
     await hub.to_agents({"type": "presence", "online": hub.online_agent_ids()})
     return {"ok": True}
@@ -550,6 +562,7 @@ async def conversation_note(
         raise HTTPException(status_code=403, detail="无权修改该会话")
     updated = db.set_conversation_note(cid, body.note.strip())
     await hub.to_agents({"type": "conversation", "conversation": updated})
+    db.audit("note_update", agent, f"conversation:{cid}")
     return {"conversation": updated}
 
 
@@ -679,8 +692,16 @@ async def settings_put(body: SettingsIn, admin: dict = Depends(admin_only)):
         "auto_assign", "bot_name", "auto_reply_enabled", "accent_color",
     }
     for key, value in body.settings.items():
-        if key in allowed:
-            db.set_setting(key, str(value)[:1000])
+        if key not in allowed:
+            continue
+        value = str(value)[:1000]
+        if key == "accent_color":
+            import re
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+                raise HTTPException(status_code=400, detail="主题色必须为 #RRGGBB 格式")
+        if key == "work_hours" and value.strip() and db.parse_work_hours(value) is None:
+            raise HTTPException(status_code=400, detail="服务时间格式应为 09:00-18:00")
+        db.set_setting(key, value)
     db.audit("settings_update", admin, "settings", ",".join(sorted(body.settings)))
     return {"settings": db.all_settings()}
 
@@ -696,6 +717,28 @@ async def quick_reply_create(body: QuickReplyIn, agent: dict = Depends(current_a
         raise HTTPException(status_code=403, detail="仅管理员可创建公共话术")
     owner = None if body.scope == "public" else agent["id"]
     rid = db.add_quick_reply(body.title.strip(), body.content.strip(), owner)
+    db.audit("quick_create", agent, f"quick:{rid}", body.title.strip()[:64])
+    return {"quick_reply": db.get_quick_reply(rid)}
+
+
+@app.patch("/api/quick-replies/{rid}")
+async def quick_reply_update(rid: int, body: QuickReplyPatch, agent: dict = Depends(current_agent)):
+    row = db.get_quick_reply(rid)
+    if not row:
+        raise HTTPException(status_code=404, detail="话术不存在")
+    if row["agent_id"] is not None and row["agent_id"] != agent["id"] and agent["role"] != "admin":
+        raise HTTPException(status_code=403, detail="只能编辑自己的话术")
+    scope = body.scope or ("personal" if row["agent_id"] else "public")
+    if scope not in ("personal", "public"):
+        raise HTTPException(status_code=400, detail="无效的话术归属")
+    if scope == "public" and agent["role"] != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可设置公共话术")
+    title = (body.title if body.title is not None else row["title"]).strip()
+    content = (body.content if body.content is not None else row["content"]).strip()
+    owner = None if scope == "public" else (agent["id"] if agent["role"] == "admin" else row["agent_id"])
+    db.execute("UPDATE quick_replies SET title = ?, content = ?, agent_id = ? WHERE id = ?",
+               (title, content, owner, rid))
+    db.audit("quick_update", agent, f"quick:{rid}", title[:64])
     return {"quick_reply": db.get_quick_reply(rid)}
 
 
@@ -709,6 +752,7 @@ async def quick_reply_delete(rid: int, agent: dict = Depends(current_agent)):
     if row["agent_id"] is None and agent["role"] != "admin":
         raise HTTPException(status_code=403, detail="公共话术需要管理员删除")
     db.delete_quick_reply(rid)
+    db.audit("quick_delete", agent, f"quick:{rid}", row["title"][:64])
     return {"ok": True}
 
 
@@ -718,7 +762,7 @@ async def auto_replies(admin: dict = Depends(admin_only)):
 
 
 @app.post("/api/auto-replies")
-async def auto_reply_create(body: AutoReplyIn, admin: dict = Depends(admin_only)):
+async def auto_reply_create(request: Request, body: AutoReplyIn, admin: dict = Depends(admin_only)):
     rid = db.execute(
         "INSERT INTO auto_replies(keyword, match_type, reply, enabled, created_at)"
         " VALUES(?,?,?,?,?)",
@@ -730,11 +774,12 @@ async def auto_reply_create(body: AutoReplyIn, admin: dict = Depends(admin_only)
             db.now(),
         ),
     )
+    db.audit("auto_create", admin, f"auto:{rid}", body.keyword.strip()[:64], client_ip(request))
     return {"auto_reply": db.q1("SELECT * FROM auto_replies WHERE id = ?", (rid,))}
 
 
 @app.patch("/api/auto-replies/{rid}")
-async def auto_reply_update(rid: int, body: AutoReplyPatch, admin: dict = Depends(admin_only)):
+async def auto_reply_update(request: Request, rid: int, body: AutoReplyPatch, admin: dict = Depends(admin_only)):
     if not db.q1("SELECT id FROM auto_replies WHERE id = ?", (rid,)):
         raise HTTPException(status_code=404, detail="规则不存在")
     fields: dict[str, Any] = {}
@@ -749,12 +794,14 @@ async def auto_reply_update(rid: int, body: AutoReplyPatch, admin: dict = Depend
     if fields:
         sets = ", ".join(f"{k} = ?" for k in fields)
         db.execute(f"UPDATE auto_replies SET {sets} WHERE id = ?", (*fields.values(), rid))
+    db.audit("auto_update", admin, f"auto:{rid}", ",".join(sorted(fields)), client_ip(request))
     return {"auto_reply": db.q1("SELECT * FROM auto_replies WHERE id = ?", (rid,))}
 
 
 @app.delete("/api/auto-replies/{rid}")
-async def auto_reply_delete(rid: int, admin: dict = Depends(admin_only)):
+async def auto_reply_delete(request: Request, rid: int, admin: dict = Depends(admin_only)):
     db.execute("DELETE FROM auto_replies WHERE id = ?", (rid,))
+    db.audit("auto_delete", admin, f"auto:{rid}", "", client_ip(request))
     return {"ok": True}
 
 
@@ -806,11 +853,14 @@ async def leads_list(admin: dict = Depends(admin_only), status: str = Query(""))
 
 
 @app.patch("/api/leads/{lead_id}")
-async def lead_update(lead_id: int, body: StatusIn, admin: dict = Depends(admin_only)):
+async def lead_update(request: Request, lead_id: int, body: LeadUpdateIn, admin: dict = Depends(admin_only)):
     if body.status not in ("new", "handled"):
         raise HTTPException(status_code=400, detail="非法状态")
-    db.mark_lead(lead_id, body.status)
-    return {"ok": True}
+    if not db.q1("SELECT id FROM leads WHERE id = ?", (lead_id,)):
+        raise HTTPException(status_code=404, detail="留言不存在")
+    db.mark_lead(lead_id, body.status, body.note, admin["id"])
+    db.audit("lead_update", admin, f"lead:{lead_id}", body.status, client_ip(request))
+    return {"ok": True, "lead": db.q1("SELECT * FROM leads WHERE id = ?", (lead_id,))}
 
 
 @app.get("/api/leads/export.csv")
@@ -818,11 +868,14 @@ async def leads_export(admin: dict = Depends(admin_only)):
     rows = db.list_leads(None, 5000)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["留言ID", "姓名", "联系方式", "留言内容", "状态", "会话ID", "提交时间"])
+    writer.writerow(["留言ID", "姓名", "联系方式", "留言内容", "状态", "跟进备注", "处理人", "处理时间", "会话ID", "提交时间"])
     for r in rows:
         writer.writerow([
             r["id"], r["name"], r["contact"], r["content"],
             "已处理" if r["status"] == "handled" else "待处理",
+            r.get("followup_note") or "",
+            next((a["display_name"] for a in db.list_agents() if a["id"] == r.get("handled_by")), ""),
+            _fmt(r.get("handled_at")),
             r["conversation_id"] or "", _fmt(r["created_at"]),
         ])
     return Response(

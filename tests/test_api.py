@@ -327,3 +327,65 @@ def test_visitor_message_rate_limit(client):
         for i in range(33)
     ]
     assert 429 in codes, codes[-5:]
+
+
+def test_quick_reply_edit_and_audit(client, admin_token):
+    created = client.post(
+        "/api/quick-replies",
+        json={"title": "原话术", "content": "原内容", "scope": "public"},
+        headers=auth(admin_token),
+    ).json()["quick_reply"]
+    updated = client.patch(
+        f"/api/quick-replies/{created['id']}",
+        json={"title": "新话术", "content": "新内容", "scope": "personal"},
+        headers=auth(admin_token),
+    )
+    assert updated.status_code == 200
+    assert updated.json()["quick_reply"]["title"] == "新话术"
+    assert updated.json()["quick_reply"]["agent_id"] is not None
+    logs = client.get("/api/audit?limit=100", headers=auth(admin_token)).json()["logs"]
+    assert any(l["action"] == "quick_update" for l in logs)
+    assert client.delete(f"/api/quick-replies/{created['id']}",
+                         headers=auth(admin_token)).status_code == 200
+
+
+def test_lead_followup_note_and_reopen(client, admin_token):
+    session = client.post("/api/visitor/session", json={}).json()
+    lead = client.post("/api/visitor/lead", json={
+        "token": session["token"], "name": "跟进测试", "contact": "follow@example.com",
+        "content": "需要回访",
+    }).json()["lead"]
+    res = client.patch(f"/api/leads/{lead['id']}",
+                       json={"status": "handled", "note": "已电话沟通"},
+                       headers=auth(admin_token))
+    assert res.status_code == 200
+    row = client.get("/api/leads?status=handled", headers=auth(admin_token)).json()["leads"]
+    saved = next(l for l in row if l["id"] == lead["id"])
+    assert saved["followup_note"] == "已电话沟通"
+    assert saved["handled_at"] is not None
+    assert client.patch(f"/api/leads/{lead['id']}", json={"status": "new"},
+                        headers=auth(admin_token)).status_code == 200
+    exported = client.get("/api/leads/export.csv", headers=auth(admin_token))
+    assert "跟进备注" in exported.text
+
+
+def test_settings_validation(client, admin_token):
+    invalid_color = client.put("/api/settings", json={"settings": {"accent_color": "blue"}},
+                               headers=auth(admin_token))
+    assert invalid_color.status_code == 400
+    invalid_hours = client.put("/api/settings", json={"settings": {"work_hours": "bad"}},
+                               headers=auth(admin_token))
+    assert invalid_hours.status_code == 400
+
+
+def test_admin_cookie_download_and_logout(client):
+    # 下载入口使用 HttpOnly cookie，而不是依赖前端注入 Authorization 头。
+    assert client.post("/api/auth/login", json={
+        "username": "admin", "password": "admin123",
+    }).status_code == 200
+    res = client.get("/api/conversations/export.csv")
+    assert res.status_code == 200
+    assert res.text.startswith("\ufeff会话ID")
+    logout = client.post("/api/auth/logout")
+    assert logout.status_code == 200
+    assert client.get("/api/admin/backup").status_code == 401

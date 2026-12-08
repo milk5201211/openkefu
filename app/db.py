@@ -102,6 +102,9 @@ CREATE TABLE IF NOT EXISTS leads (
     contact         TEXT NOT NULL,
     content         TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'new',       -- new | handled
+    followup_note   TEXT NOT NULL DEFAULT '',
+    handled_by      INTEGER REFERENCES agents(id) ON DELETE SET NULL,
+    handled_at      INTEGER,
     created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status, created_at DESC);
@@ -122,6 +125,9 @@ CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at DESC);
 # 轻量迁移：SQLite 的 ALTER TABLE ADD COLUMN 只能在缺列时执行。
 MIGRATIONS = [
     ("conversations", "note", "TEXT"),
+    ("leads", "followup_note", "TEXT NOT NULL DEFAULT ''"),
+    ("leads", "handled_by", "INTEGER"),
+    ("leads", "handled_at", "INTEGER"),
 ]
 
 DEFAULT_SETTINGS = {
@@ -752,15 +758,21 @@ def list_leads(status: str | None = None, limit: int = 100) -> list[dict]:
         where = "l.status = ?"
         params.append(status)
     return q(
-        "SELECT l.*, v.name AS visitor_name FROM leads l"
+        "SELECT l.*, v.name AS visitor_name, a.display_name AS handled_by_name FROM leads l"
         " LEFT JOIN visitors v ON v.id = l.visitor_id"
+        " LEFT JOIN agents a ON a.id = l.handled_by"
         f" WHERE {where} ORDER BY l.id DESC LIMIT ?",
         (*params, limit),
     )
 
 
-def mark_lead(lead_id: int, status: str) -> None:
-    execute("UPDATE leads SET status = ? WHERE id = ?", (status, lead_id))
+def mark_lead(lead_id: int, status: str, note: str = "", agent_id: int | None = None) -> None:
+    handled_at = now() if status == "handled" else None
+    execute(
+        "UPDATE leads SET status = ?, followup_note = ?, handled_by = ?, handled_at = ?"
+        " WHERE id = ?",
+        (status, note[:2000], agent_id if status == "handled" else None, handled_at, lead_id),
+    )
 
 
 # --------------------------------------------------------------------------- #

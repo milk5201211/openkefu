@@ -46,6 +46,21 @@
 
   function start() {
     $("footUser").textContent = state.me.display_name + "（" + state.me.username + "）";
+    $("btnLogout").addEventListener("click", async () => {
+      try { await App.api("/api/auth/logout", { method: "POST" }); } catch (e) { /* token may already be expired */ }
+      App.setToken("");
+      location.reload();
+    });
+    document.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-download]");
+      if (!btn) return;
+      btn.disabled = true;
+      try {
+        await App.download(btn.dataset.download, btn.dataset.filename || "");
+        App.toast("下载已开始", "ok");
+      } catch (err) { App.toast(err.message, "err"); }
+      btn.disabled = false;
+    });
     $("sideNav").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-view]");
       if (!btn) return;
@@ -88,7 +103,7 @@
       '<span><i style="background:#99e2c8"></i>消息数（独立缩放）</span></div></div>' +
       '<div class="panel-body"><div class="chart" id="chart"></div></div></div>' +
       '<div class="panel"><div class="panel-head"><h2>最近会话</h2>' +
-      '<a class="muted small" href="/api/conversations/export.csv">导出 CSV</a></div>' +
+      '<button class="link-btn" data-download="/api/conversations/export.csv" data-filename="conversations.csv">导出 CSV</button></div>' +
       '<div id="recentWrap"></div></div>';
 
     try {
@@ -161,7 +176,7 @@
     status = status || "";
     keyword = keyword || "";
     root().innerHTML = head("会话记录", "检索全量会话，导出用于质检与复盘",
-      '<a class="btn" href="/api/conversations/export.csv">导出 CSV</a>') +
+      '<button class="btn" data-download="/api/conversations/export.csv" data-filename="conversations.csv">导出 CSV</button>') +
       '<div class="panel"><div class="panel-head"><div class="filter-row">' +
       '<select id="fStatus"><option value="">全部状态</option>' +
       '<option value="active"' + (status === "active" ? " selected" : "") + ">进行中</option>" +
@@ -191,7 +206,7 @@
   async function renderLeads(status) {
     status = status || "";
     root().innerHTML = head("访客留言", "客服离线或非工作时间收集的联系方式，及时跟进避免流失",
-      '<a class="btn" href="/api/leads/export.csv">导出 CSV</a>') +
+      '<button class="btn" data-download="/api/leads/export.csv" data-filename="leads.csv">导出 CSV</button>') +
       '<div class="panel"><div class="panel-head"><div class="filter-row">' +
       '<select id="lStatus"><option value="">全部状态</option>' +
       '<option value="new"' + (status === "new" ? " selected" : "") + ">待处理</option>" +
@@ -215,8 +230,9 @@
                 : '<span class="badge warn">待处理</span>') +
               '</td><td class="num">' + App.fmtDateTime(l.created_at) +
               '</td><td class="table-actions">' +
-              (l.status === "handled" ? "" :
-                '<button class="btn sm" data-lead="' + l.id + '">标记已处理</button>') +
+              '<button class="btn sm" data-lead-detail="' + l.id + '">跟进</button>' +
+              (l.status === "handled" ? '<button class="btn sm" data-lead-reopen="' + l.id + '">重新打开</button>'
+                : '<button class="btn sm" data-lead="' + l.id + '">标记已处理</button>') +
               "</td></tr>").join("") + "</tbody></table>"
           : '<div class="empty">暂无留言</div>';
 
@@ -231,11 +247,50 @@
               loadLeadBadge();
             } catch (err) { App.toast(err.message, "err"); }
           }));
+        $("leadTable").querySelectorAll("[data-lead-reopen]").forEach((btn) =>
+          btn.addEventListener("click", async () => {
+            try {
+              await App.api("/api/leads/" + btn.dataset.leadReopen, {
+                method: "PATCH", body: { status: "new" },
+              });
+              App.toast("已重新打开", "ok");
+              load();
+              loadLeadBadge();
+            } catch (err) { App.toast(err.message, "err"); }
+          }));
+        $("leadTable").querySelectorAll("[data-lead-detail]").forEach((btn) =>
+          btn.addEventListener("click", () => leadModal(rows.find((l) => l.id === Number(btn.dataset.leadDetail)))));
       } catch (err) { showError(err); }
     };
     $("btnLeadFilter").addEventListener("click", () => renderLeads($("lStatus").value));
     $("lStatus").addEventListener("change", () => renderLeads($("lStatus").value));
     await load();
+  }
+
+  function leadModal(lead) {
+    if (!lead) return;
+    const body =
+      '<div class="filter-row"><span class="muted">' + App.esc(lead.name) + ' · ' +
+      App.esc(lead.contact) + '</span>' + statusBadge(lead.status === "handled" ? "closed" : "queued") + "</div>" +
+      '<p class="muted">' + App.esc(lead.content) + "</p>" +
+      '<div class="field"><label>跟进备注</label><textarea id="leadNote" rows="4" maxlength="2000" placeholder="记录联系结果、下一步计划">' +
+      App.esc(lead.followup_note || "") + "</textarea></div>" +
+      (lead.handled_by_name ? '<p class="muted small">上次处理：' + App.esc(lead.handled_by_name) + " · " +
+        App.fmtDateTime(lead.handled_at) + "</p>" : "");
+    const modal = App.openModal("留言跟进 #" + lead.id, body,
+      '<button class="btn" data-close>取消</button><button class="btn primary" id="saveLeadFollowup">保存跟进</button>');
+    modal.querySelector("#saveLeadFollowup").addEventListener("click", async () => {
+      const status = lead.status === "handled" ? "handled" : "new";
+      try {
+        await App.api("/api/leads/" + lead.id, {
+          method: "PATCH", body: { status, note: modal.querySelector("#leadNote").value.trim() },
+        });
+        App.closeModal();
+        App.toast("跟进记录已保存", "ok");
+        renderLeads();
+        loadLeadBadge();
+      } catch (err) { App.toast(err.message, "err"); }
+    });
   }
 
   async function loadLeadBadge() {
@@ -342,7 +397,10 @@
         login: "登录", login_failed: "登录失败", accept: "接入会话", close: "结束会话",
         transfer: "转接会话", transfer_queue: "退回排队", agent_create: "新增坐席",
         agent_update: "修改坐席", agent_delete: "删除坐席", settings_update: "修改设置",
-        lead: "访客留言", backup: "数据备份",
+        lead: "访客留言", lead_update: "留言跟进", backup: "数据备份", logout: "退出登录",
+        quick_create: "新增话术", quick_update: "编辑话术", quick_delete: "删除话术",
+        auto_create: "新增自动回复", auto_update: "编辑自动回复", auto_delete: "删除自动回复",
+        note_update: "修改会话备注",
       };
       $("auditTable").innerHTML = rows.length
         ? '<table class="grid"><thead><tr><th>时间</th><th>操作人</th><th>动作</th>' +
@@ -483,7 +541,8 @@
             (r.match_type === "exact" ? "完全匹配" : "包含") + "</td><td>" +
             App.esc(shorten(r.reply, 40)) + '</td><td><button class="switch ' +
             (r.enabled ? "on" : "") + '" data-toggle="' + r.id + '"></button></td>' +
-            '<td class="table-actions"><button class="btn danger sm" data-remove="' + r.id + '">删除</button></td></tr>'
+            '<td class="table-actions"><button class="btn sm" data-edit-auto="' + r.id + '">编辑</button>' +
+            '<button class="btn danger sm" data-remove="' + r.id + '">删除</button></td></tr>'
           ).join("") + "</tbody></table>"
         : '<div class="empty">暂无规则</div>';
 
@@ -498,6 +557,9 @@
           } catch (err) { App.toast(err.message, "err"); }
         });
       });
+      $("autoTable").querySelectorAll("[data-edit-auto]").forEach((btn) => {
+        btn.addEventListener("click", () => autoModal(rows.find((r) => r.id === Number(btn.dataset.editAuto))));
+      });
       $("autoTable").querySelectorAll("[data-remove]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           if (!confirm("删除该规则？")) return;
@@ -508,6 +570,30 @@
         });
       });
     } catch (err) { showError(err); }
+  }
+
+  function autoModal(rule) {
+    if (!rule) return;
+    const body =
+      '<div class="field"><label>关键词</label><input id="editAutoKeyword" maxlength="64" value="' + App.esc(rule.keyword) + '"></div>' +
+      '<div class="field" style="margin-top:12px"><label>匹配方式</label><select id="editAutoType">' +
+      '<option value="contains"' + (rule.match_type === "contains" ? " selected" : "") + '>包含关键词</option>' +
+      '<option value="exact"' + (rule.match_type === "exact" ? " selected" : "") + '>完全匹配</option></select></div>' +
+      '<div class="field" style="margin-top:12px"><label>回复内容</label><textarea id="editAutoReply" rows="3" maxlength="2000">' +
+      App.esc(rule.reply) + "</textarea></div>";
+    const modal = App.openModal("编辑自动回复", body,
+      '<button class="btn" data-close>取消</button><button class="btn primary" id="saveAutoEdit">保存</button>');
+    modal.querySelector("#saveAutoEdit").addEventListener("click", async () => {
+      const keyword = modal.querySelector("#editAutoKeyword").value.trim();
+      const reply = modal.querySelector("#editAutoReply").value.trim();
+      if (!keyword || !reply) return App.toast("关键词与回复内容不能为空", "err");
+      try {
+        await App.api("/api/auto-replies/" + rule.id, {
+          method: "PATCH", body: { keyword, reply, match_type: modal.querySelector("#editAutoType").value },
+        });
+        App.closeModal(); App.toast("规则已更新", "ok"); loadAuto();
+      } catch (err) { App.toast(err.message, "err"); }
+    });
   }
 
   /* ---------------- quick replies ---------------- */
@@ -550,10 +636,14 @@
             '</td><td><span class="badge ' + (r.agent_id ? "blue" : "gray") + '">' +
             (r.agent_id ? "个人" : "公共") + "</span>" +
             (r.owner_name ? ' <span class="muted small">' + App.esc(r.owner_name) + "</span>" : "") +
-            '</td><td class="table-actions"><button class="btn danger sm" data-remove="' + r.id +
+            '</td><td class="table-actions"><button class="btn sm" data-edit-quick="' + r.id + '">编辑</button>' +
+            '<button class="btn danger sm" data-remove="' + r.id +
             '">删除</button></td></tr>').join("") + "</tbody></table>"
         : '<div class="empty">暂无话术</div>';
 
+      $("quickTable").querySelectorAll("[data-edit-quick]").forEach((btn) => {
+        btn.addEventListener("click", () => quickModal(rows.find((r) => r.id === Number(btn.dataset.editQuick))));
+      });
       $("quickTable").querySelectorAll("[data-remove]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           if (!confirm("删除该话术？")) return;
@@ -564,6 +654,30 @@
         });
       });
     } catch (err) { showError(err); }
+  }
+
+  function quickModal(item) {
+    if (!item) return;
+    const body =
+      '<div class="field"><label>标题</label><input id="editQuickTitle" maxlength="64" value="' + App.esc(item.title) + '"></div>' +
+      '<div class="field" style="margin-top:12px"><label>内容</label><textarea id="editQuickContent" rows="3" maxlength="2000">' +
+      App.esc(item.content) + "</textarea></div>" +
+      '<div class="field" style="margin-top:12px"><label>归属</label><select id="editQuickScope">' +
+      '<option value="public"' + (!item.agent_id ? " selected" : "") + '>公共话术</option>' +
+      '<option value="personal"' + (item.agent_id ? " selected" : "") + '>我的个人话术</option></select></div>';
+    const modal = App.openModal("编辑快捷话术", body,
+      '<button class="btn" data-close>取消</button><button class="btn primary" id="saveQuickEdit">保存</button>');
+    modal.querySelector("#saveQuickEdit").addEventListener("click", async () => {
+      const title = modal.querySelector("#editQuickTitle").value.trim();
+      const content = modal.querySelector("#editQuickContent").value.trim();
+      if (!title || !content) return App.toast("标题与内容不能为空", "err");
+      try {
+        await App.api("/api/quick-replies/" + item.id, {
+          method: "PATCH", body: { title, content, scope: modal.querySelector("#editQuickScope").value },
+        });
+        App.closeModal(); App.toast("话术已更新", "ok"); loadQuick();
+      } catch (err) { App.toast(err.message, "err"); }
+    });
   }
 
   /* ---------------- settings ---------------- */
@@ -598,7 +712,7 @@
         '<div class="panel"><div class="panel-head"><h2>数据维护</h2></div><div class="panel-body">' +
         '<p class="muted small" style="margin:0 0 12px">备份文件为 SQLite 一致快照，可直接用于迁移或恢复。' +
         '恢复方式：停止服务后用备份覆盖 <code>data/openkefu.db</code> 再启动。</p>' +
-        '<a class="btn" href="/api/admin/backup">下载数据库备份</a>' +
+        '<button class="btn" data-download="/api/admin/backup">下载数据库备份</button>' +
         "</div></div>" +
         '<div class="filter-row"><button class="btn primary" id="btnSaveSettings">保存设置</button>' +
         '<button class="btn ghost" id="btnReload">还原</button></div>';
@@ -658,6 +772,8 @@
         '<div class="filter-row" style="margin-bottom:12px">' + statusBadge(c.status) +
         '<span class="muted small">访客 ' + App.esc(c.visitor_name) + " · 客服 " +
         App.esc(c.agent_name || "未分配") + " · " + App.fmtDateTime(c.created_at) + "</span></div>" +
+        '<div class="field" style="margin-bottom:12px"><label>会话备注（仅客服与管理员可见）</label>' +
+        '<textarea id="transcriptNote" rows="2" maxlength="1000">' + App.esc(c.note || "") + "</textarea></div>" +
         '<div class="transcript"><div class="msg-list">' +
         (data.messages || []).map((m) => {
           if (m.sender_type === "system" || m.kind === "system") {
@@ -670,7 +786,18 @@
             '</div><div class="meta">' + App.esc(name) + " · " + App.fmtDateTime(m.created_at) +
             "</div></div></div>";
         }).join("") + "</div></div>";
-      App.openModal("会话 #" + c.id + " 对话记录", body);
+      const modal = App.openModal("会话 #" + c.id + " 对话记录", body,
+        '<button class="btn" data-close>关闭</button><button class="btn primary" id="saveTranscriptNote">保存备注</button>');
+      modal.querySelector("#saveTranscriptNote").addEventListener("click", async () => {
+        try {
+          await App.api("/api/conversations/" + c.id + "/note", {
+            method: "PATCH", body: { note: modal.querySelector("#transcriptNote").value.trim() },
+          });
+          App.toast("会话备注已保存", "ok");
+          App.closeModal();
+          if (state.view === "conversations") renderConversations();
+        } catch (err) { App.toast(err.message, "err"); }
+      });
     } catch (err) { App.toast(err.message, "err"); }
   });
 
