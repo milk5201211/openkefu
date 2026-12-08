@@ -1,0 +1,24 @@
+# 数据与运行时产物
+data/
+*.db
+*.db-wal
+*.db-shm
+secret.key
+uploads/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# 编辑器与系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 前端依赖（本项目无需构建，保留以防本地实验）
+node_modules/

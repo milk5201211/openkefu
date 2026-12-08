@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>客服工作台 · OpenKefu</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%232563eb'/><path d='M9 12.5h14M9 17h9' stroke='white' stroke-width='2.2' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/agent.css">
+</head>
+<body class="agent-body">
+
+<header class="topbar">
+  <div class="left">
+    <div class="logo">
+      <div class="logo-mark">唯</div>
+      <div class="logo-name">OpenKefu 工作台</div>
+    </div>
+    <nav>
+      <a href="/" >首页</a>
+      <a href="/agent" class="active">工作台</a>
+      <a href="/admin">管理后台</a>
+      <a href="/visitor" target="_blank" rel="noopener">访客端 ↗</a>
+    </nav>
+  </div>
+  <div class="right">
+    <label class="status-pick">
+      <span class="dot on" id="myDot"></span>
+      <select id="myStatus" aria-label="我的状态">
+        <option value="online">在线</option>
+        <option value="busy">忙碌</option>
+        <option value="offline">离线</option>
+      </select>
+    </label>
+    <div class="me">
+      <div class="avatar" id="myAvatar" style="background:#2563eb">客</div>
+      <span id="myName">—</span>
+    </div>
+    <button class="btn ghost sm" id="btnLogout">退出</button>
+  </div>
+</header>
+
+<main class="workbench">
+  <aside class="col-list" id="colList">
+    <div class="list-head">
+      <h2>会话</h2>
+      <div class="search-row">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="search" id="search" placeholder="搜索访客 / 会话 ID">
+      </div>
+      <div class="tabs" id="tabs">
+        <button data-status="active" class="active">进行中 <span class="count" id="cActive">0</span></button>
+        <button data-status="queued">排队 <span class="count" id="cQueued">0</span></button>
+        <button data-status="closed">已结束 <span class="count" id="cClosed">0</span></button>
+      </div>
+    </div>
+    <div class="conv-list" id="convList"></div>
+  </aside>
+
+  <section class="col-chat">
+    <div class="chat-top" id="chatTop">
+      <div class="who">
+        <div class="avatar" id="curAvatar" style="background:#94a3b8">?</div>
+        <div>
+          <div class="name" id="curName">未选择会话</div>
+          <div class="sub" id="curSub">从左侧选择一个会话开始</div>
+        </div>
+      </div>
+      <div class="actions" id="chatActions"></div>
+    </div>
+
+    <div class="chat-scroll" id="chatScroll">
+      <div class="empty" id="chatEmpty">选择一个会话，查看完整对话记录</div>
+      <div class="msg-list" id="messages" hidden></div>
+    </div>
+
+    <div class="agent-composer" id="composer" hidden>
+      <div class="qr-panel" id="qrPanel">
+        <div class="qr-head"><span>快捷回复</span><span>点击插入</span></div>
+        <div id="qrList"></div>
+      </div>
+      <div class="composer-inner">
+        <div class="composer-bar">
+          <button class="btn ghost icon" id="btnQr" title="快捷回复">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h7"/></svg>
+          </button>
+          <textarea id="agentInput" rows="1" placeholder="输入回复内容，Enter 发送，Shift + Enter 换行" maxlength="2000"></textarea>
+          <button class="btn ghost icon" id="btnImg" title="发送图片">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.05 12.3 20.1a5.5 5.5 0 0 1-7.8-7.8l9.1-9.1a3.7 3.7 0 0 1 5.2 5.2l-9.1 9.1a1.8 1.8 0 0 1-2.6-2.6l8.4-8.4"/></svg>
+          </button>
+          <button class="btn primary" id="btnSend">发送</button>
+        </div>
+        <div class="composer-meta">
+          <span id="connState">连接中…</span>
+          <span id="chatMeta"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="col-info">
+    <div class="info-block">
+      <h3>访客信息</h3>
+      <div class="info-card" id="visitorInfo">
+        <div class="empty" style="padding:16px 0">暂无数据</div>
+      </div>
+    </div>
+    <div class="info-block">
+      <h3>会话信息</h3>
+      <div class="info-card" id="convInfo">
+        <div class="empty" style="padding:16px 0">暂无数据</div>
+      </div>
+    </div>
+    <div class="info-block">
+      <h3>快捷回复</h3>
+      <div class="info-card" id="qrMini">
+        <div class="empty" style="padding:16px 0">加载中…</div>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<div class="login-mask" id="loginMask">
+  <div class="login-card">
+    <div class="logo">
+      <div class="logo-mark">唯</div>
+      <div class="logo-name">OpenKefu</div>
+    </div>
+    <h1>登录客服工作台</h1>
+    <p class="lead">使用管理后台分配的客服账号登录</p>
+    <form id="loginForm">
+      <div class="field">
+        <label for="loginUser">账号</label>
+        <input type="text" id="loginUser" autocomplete="username" value="kefu01">
+      </div>
+      <div class="field">
+        <label for="loginPass">密码</label>
+        <input type="password" id="loginPass" autocomplete="current-password" value="kefu123">
+      </div>
+      <button class="btn primary" type="submit" id="btnLogin">登录</button>
+      <div class="login-err" id="loginErr"></div>
+    </form>
+    <div class="login-hint">
+      演示账号：客服 <b>kefu01 / kefu123</b>，管理员 <b>admin / admin123</b>。<br>
+      首次部署后请立即在「管理后台 → 系统设置」修改初始密码。
+    </div>
+  </div>
+</div>
+
+<input type="file" id="fileInput" accept="image/*" hidden>
+<script src="/assets/common.js"></script>
+<script src="/assets/agent.js"></script>
+</body>
+</html>

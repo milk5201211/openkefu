@@ -1,0 +1,15 @@
+services:
+  openkefu:
+    build: .
+    container_name: openkefu
+    ports:
+      - "8000:8000"
+    environment:
+      KEFU_DATA_DIR: /data
+      # 仅首次建库时生效，请改成自己的强密码
+      KEFU_ADMIN_PASSWORD: ${KEFU_ADMIN_PASSWORD:-admin123}
+      KEFU_AGENT_PASSWORD: ${KEFU_AGENT_PASSWORD:-kefu123}
+      KEFU_TOKEN_TTL: "43200"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

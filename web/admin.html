@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理后台 · OpenKefu</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%232563eb'/><path d='M9 12.5h14M9 17h9' stroke='white' stroke-width='2.2' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/admin.css">
+</head>
+<body class="admin-body">
+
+<div class="admin-shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">唯</div>
+      <div>
+        <div class="brand-name">OpenKefu</div>
+        <div class="brand-sub">运营管理后台</div>
+      </div>
+    </div>
+    <nav id="sideNav">
+      <button data-view="overview" class="active">概览</button>
+      <button data-view="conversations">会话记录</button>
+      <div class="sep"></div>
+      <button data-view="agents">坐席管理</button>
+      <button data-view="auto">自动回复</button>
+      <button data-view="quick">快捷回复</button>
+      <button data-view="settings">系统设置</button>
+    </nav>
+    <div class="foot">
+      当前账号：<span id="footUser">—</span><br>
+      <a href="/agent">进入工作台</a> · <a href="/visitor" target="_blank" rel="noopener">访客端</a><br>
+      版本 1.0.0
+    </div>
+  </aside>
+
+  <main class="admin-main">
+    <div id="viewRoot"></div>
+  </main>
+</div>
+
+<div class="login-mask" id="loginMask">
+  <div class="login-card">
+    <div class="logo">
+      <div class="logo-mark">唯</div>
+      <div class="logo-name">OpenKefu</div>
+    </div>
+    <h1>登录管理后台</h1>
+    <p class="lead">仅管理员账号可访问坐席、规则与系统配置</p>
+    <form id="loginForm">
+      <div class="field">
+        <label for="loginUser">账号</label>
+        <input type="text" id="loginUser" autocomplete="username" value="admin">
+      </div>
+      <div class="field">
+        <label for="loginPass">密码</label>
+        <input type="password" id="loginPass" autocomplete="current-password" value="admin123">
+      </div>
+      <button class="btn primary" type="submit" id="btnLogin">登录</button>
+      <div class="login-err" id="loginErr"></div>
+    </form>
+    <div class="login-hint">
+      初始管理员：<b>admin / admin123</b>（可通过环境变量覆盖）。<br>
+      登录后请第一时间在「系统设置」中修改密码与站点信息。
+    </div>
+  </div>
+</div>
+
+<script src="/assets/common.js"></script>
+<script src="/assets/admin.js"></script>
+</body>
+</html>

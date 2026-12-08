@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>在线客服</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%232563eb'/><path d='M9 12.5h14M9 17h9' stroke='white' stroke-width='2.2' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/visitor.css">
+</head>
+<body class="visitor-body">
+
+<div class="chat-shell" id="chatShell">
+  <header class="chat-head">
+    <div class="brand">
+      <div class="brand-mark">客</div>
+      <div>
+        <div class="brand-name" id="siteName">在线客服</div>
+        <div class="brand-sub">
+          <span class="dot" id="statusDot"></span>
+          <span id="statusText">正在连接…</span>
+        </div>
+      </div>
+    </div>
+    <div class="head-note" id="workHours"></div>
+  </header>
+
+  <div class="chat-body" id="chatBody">
+    <div class="msg-list" id="messages"></div>
+    <div class="typing" id="typing" hidden><i></i><i></i><i></i><span>客服正在输入</span></div>
+  </div>
+
+  <div class="chat-foot" id="composer">
+    <div class="composer-row">
+      <button class="attach" id="btnImage" title="发送图片" aria-label="发送图片">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21.4 11.05 12.3 20.1a5.5 5.5 0 0 1-7.8-7.8l9.1-9.1a3.7 3.7 0 0 1 5.2 5.2l-9.1 9.1a1.8 1.8 0 0 1-2.6-2.6l8.4-8.4"/>
+        </svg>
+      </button>
+      <textarea id="input" rows="1" placeholder="请描述您的问题…" maxlength="2000"></textarea>
+      <button class="send-btn" id="btnSend">发送</button>
+    </div>
+    <div class="composer-tip">
+      <span>Enter 发送 · Shift + Enter 换行</span>
+      <span id="connHint"></span>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="fileInput" accept="image/*" hidden class="sr-only">
+<script src="/assets/common.js"></script>
+<script src="/assets/visitor.js"></script>
+</body>
+</html>

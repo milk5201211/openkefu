@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenKefu · 开源自托管在线客服系统</title>
+<meta name="description" content="OpenKefu 是一套可私有化部署的开源在线客服系统：访客聊天窗口、客服工作台、管理后台与 WebSocket 实时消息，Python + SQLite 单进程即可运行。">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%232563eb'/><path d='M9 12.5h14M9 17h9' stroke='white' stroke-width='2.2' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="/assets/app.css">
+<style>
+  .landing { max-width: 1080px; margin: 0 auto; padding: 28px 24px 64px; }
+  .nav { display: flex; align-items: center; justify-content: space-between; margin-bottom: 56px; }
+  .nav .logo { display: flex; align-items: center; gap: 10px; }
+  .nav .logo-mark {
+    width: 32px; height: 32px; border-radius: 9px;
+    background: linear-gradient(135deg, #2563eb, #4f8cff);
+    color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 13px;
+  }
+  .nav .logo-name { font-weight: 600; font-size: 15px; }
+  .nav-links { display: flex; gap: 6px; }
+  .nav-links a { color: var(--muted); font-size: 13px; padding: 7px 11px; border-radius: 8px; }
+  .nav-links a:hover { background: #fff; color: var(--text); text-decoration: none; }
+
+  .hero { display: grid; grid-template-columns: 1.08fr .92fr; gap: 44px; align-items: center; margin-bottom: 64px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 4px 12px; border-radius: 999px;
+    background: #eaf1ff; color: #1d4ed8; font-size: 12px; font-weight: 500;
+    margin-bottom: 16px;
+  }
+  .hero h1 { font-size: 40px; line-height: 1.22; letter-spacing: -.025em; margin-bottom: 16px; }
+  .hero h1 em { font-style: normal; color: var(--primary); }
+  .hero p.lead { color: var(--muted); font-size: 15px; line-height: 1.75; margin: 0 0 26px; max-width: 480px; }
+  .cta { display: flex; gap: 10px; flex-wrap: wrap; }
+  .cta .btn { height: 42px; padding: 0 20px; }
+
+  .mock {
+    background: #fff; border: 1px solid var(--line); border-radius: 18px;
+    box-shadow: var(--shadow-lg); overflow: hidden;
+    transform: perspective(1200px) rotateY(-6deg) rotateX(2deg);
+  }
+  .mock-bar { display: flex; gap: 5px; padding: 10px 12px; border-bottom: 1px solid var(--line); background: #fbfcfe; }
+  .mock-bar i { width: 8px; height: 8px; border-radius: 50%; background: #e2e8f0; }
+  .mock-body { display: grid; grid-template-columns: 96px 1fr; height: 300px; }
+  .mock-side { background: #fbfcfe; border-right: 1px solid var(--line); padding: 10px 8px; display: flex; flex-direction: column; gap: 8px; }
+  .mock-side span { height: 26px; border-radius: 6px; background: #eef2f8; }
+  .mock-side span:first-child { background: #dbe8ff; }
+  .mock-chat { padding: 14px; display: flex; flex-direction: column; gap: 10px; justify-content: flex-end; background: #fff; }
+  .mock-msg { max-width: 74%; padding: 8px 11px; border-radius: 10px; font-size: 11.5px; background: #eef2f8; color: #334155; }
+  .mock-msg.me { background: #2563eb; color: #fff; margin-left: auto; }
+
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 56px; }
+  .card-link {
+    display: block; padding: 20px; border-radius: 14px;
+    background: #fff; border: 1px solid var(--line);
+    transition: transform .16s ease, box-shadow .16s ease, border-color .16s ease;
+    text-decoration: none;
+  }
+  .card-link:hover { transform: translateY(-3px); box-shadow: var(--shadow-md); border-color: #cfe0ff; text-decoration: none; }
+  .card-link .ico {
+    width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center;
+    background: var(--primary-weak); color: var(--primary); margin-bottom: 12px;
+  }
+  .card-link h3 { font-size: 15px; margin-bottom: 5px; }
+  .card-link p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.65; }
+  .card-link .go { margin-top: 12px; font-size: 12.5px; color: var(--primary); }
+
+  .section-title { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; margin-bottom: 14px; }
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px; margin-bottom: 56px; }
+  .feature { padding: 16px 18px; border-radius: 12px; background: #fff; border: 1px solid var(--line); }
+  .feature h4 { font-size: 13.5px; margin-bottom: 4px; }
+  .feature p { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.65; }
+
+  pre.code {
+    background: #0f172a; color: #cbd5e1; border-radius: 12px; padding: 16px 18px;
+    font-size: 12.5px; line-height: 1.8; overflow: auto; margin: 0;
+  }
+  pre.code .c { color: #64748b; }
+  pre.code .k { color: #93c5fd; }
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 48px; }
+  .split h4 { font-size: 13px; margin-bottom: 8px; }
+  footer { border-top: 1px solid var(--line); padding-top: 20px; color: var(--muted); font-size: 12.5px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+
+  @media (max-width: 900px) {
+    .hero { grid-template-columns: 1fr; gap: 28px; }
+    .hero h1 { font-size: 30px; }
+    .mock { transform: none; }
+    .cards { grid-template-columns: 1fr; }
+    .split { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<div class="landing">
+  <nav class="nav">
+    <div class="logo">
+      <div class="logo-mark">唯</div>
+      <div class="logo-name">OpenKefu</div>
+    </div>
+    <div class="nav-links">
+      <a href="/visitor" target="_blank" rel="noopener">访客端</a>
+      <a href="/agent">工作台</a>
+      <a href="/admin">管理后台</a>
+      <a href="https://github.com/milk5201211/openkefu" target="_blank" rel="noopener">GitHub ↗</a>
+    </div>
+  </nav>
+
+  <section class="hero">
+    <div>
+      <div class="pill"><span class="dot on"></span> 可私有化部署 · MIT License</div>
+      <h1>把客服会话<br>留在<em>自己的服务器</em>上</h1>
+      <p class="lead">
+        OpenKefu 是一套完整的在线客服系统：访客聊天窗口、客服工作台、运营管理后台，
+        基于 WebSocket 的实时消息与 SQLite 持久化。单个 Python 进程即可运行，
+        不依赖云服务，聊天记录与访客数据完全归你所有。
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="/agent">进入客服工作台</a>
+        <a class="btn" href="/visitor" target="_blank" rel="noopener">体验访客端</a>
+      </div>
+    </div>
+
+    <div class="mock" aria-hidden="true">
+      <div class="mock-bar"><i></i><i></i><i></i></div>
+      <div class="mock-body">
+        <div class="mock-side">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div class="mock-chat">
+          <div class="mock-msg">你好，想咨询一下私有化部署方案</div>
+          <div class="mock-msg me">您好，支持完全私有化，数据不出内网</div>
+          <div class="mock-msg">大概需要什么配置？</div>
+          <div class="mock-msg me">2 核 4G 起步，单机可支撑数千并发连接</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="cards">
+    <a class="card-link" href="/visitor" target="_blank" rel="noopener">
+      <div class="ico">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-6a8 8 0 1 1 18-5z"/></svg>
+      </div>
+      <h3>访客端</h3>
+      <p>免登录匿名会话，支持文字、图片、输入提示、历史消息与满意度评价，可一行代码嵌入任意网站。</p>
+      <div class="go">打开聊天窗口 →</div>
+    </a>
+    <a class="card-link" href="/agent">
+      <div class="ico">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 5h16v10H8l-4 4z"/><path d="M8 9h8M8 12h5"/></svg>
+      </div>
+      <h3>客服工作台</h3>
+      <p>会话排队与自动分配、未读提醒、快捷回复、转接与结束会话，右侧展示访客来源与设备信息。</p>
+      <div class="go">登录工作台 →</div>
+    </a>
+    <a class="card-link" href="/admin">
+      <div class="ico">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h7v6H4zM13 6h7v4h-7zM13 14h7v4h-7zM4 16h7v2H4z"/></svg>
+      </div>
+      <h3>管理后台</h3>
+      <p>坐席账号与角色、关键词自动回复、快捷话术、会话记录检索与 CSV 导出、响应与满意度统计。</p>
+      <div class="go">进入后台 →</div>
+    </a>
+  </div>
+
+  <div class="section-title">核心能力</div>
+  <div class="features">
+    <div class="feature"><h4>WebSocket 实时双向</h4><p>消息即时到达，带心跳与断线重连；服务端处理消息去重，网络抖动不重复不丢失。</p></div>
+    <div class="feature"><h4>零外部依赖</h4><p>FastAPI + SQLite，无需 Redis、消息队列与前端构建链，clone 后两条命令启动。</p></div>
+    <div class="feature"><h4>数据自持</h4><p>全部会话、访客与评价落本地库，支持随时导出 CSV 做质检与归档。</p></div>
+    <div class="feature"><h4>自动分配与机器人</h4><p>按在线状态与负载分配坐席；未分配时按关键词自动应答，降低首响等待。</p></div>
+    <div class="feature"><h4>可嵌入组件</h4><p>一行 script 引入悬浮聊天按钮，也可用 iframe 独立接入，样式跟随主题色。</p></div>
+    <div class="feature"><h4>易于二次开发</h4><p>单文件路由、纯 SQL 数据层、原生 JS 前端，没有黑盒框架，改起来直接。</p></div>
+  </div>
+
+  <div class="section-title">快速开始</div>
+  <div class="split">
+    <div>
+      <h4>本地运行</h4>
+      <pre class="code"><span class="c"># 1. 安装依赖</span>
+python -m venv .venv
+.venv\Scripts\activate   <span class="c"># macOS/Linux: source .venv/bin/activate</span>
+pip install -r requirements.txt
+
+<span class="c"># 2. 启动</span>
+python -m uvicorn app.main:app --port 8000</pre>
+    </div>
+    <div>
+      <h4>嵌入到你的网站</h4>
+      <pre class="code">&lt;<span class="k">script</span>&gt;
+  window.OpenKefuConfig = {
+    siteName: <span style="color:#a5d6a7">"在线客服"</span>,
+    color: <span style="color:#a5d6a7">"#2563eb"</span>,
+    position: <span style="color:#a5d6a7">"right"</span>
+  };
+&lt;/<span class="k">script</span>&gt;
+&lt;<span class="k">script</span> src=<span style="color:#a5d6a7">"http://你的域名:8000/widget.js"</span> async&gt;&lt;/<span class="k">script</span>&gt;</pre>
+    </div>
+  </div>
+
+  <footer>
+    <span>OpenKefu 1.0.0 · 独立实现，MIT License</span>
+    <span>默认账号 admin / admin123 · kefu01 / kefu123（首次部署后请立即修改）</span>
+  </footer>
+</div>
+
+</body>
+</html>
