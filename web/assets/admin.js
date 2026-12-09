@@ -465,6 +465,10 @@
       '<div class="field" style="margin-top:12px"><label>角色</label><select id="mRole">' +
       '<option value="agent"' + (!isNew && agent.role === "agent" ? " selected" : "") + ">客服</option>" +
       '<option value="admin"' + (!isNew && agent.role === "admin" ? " selected" : "") + ">管理员</option></select></div>" +
+      (isNew ? "" : '<div class="field" style="margin-top:12px"><label>在线状态</label><select id="mStatus">' +
+        '<option value="online"' + (agent.status === "online" ? " selected" : "") + '>在线</option>' +
+        '<option value="busy"' + (agent.status === "busy" ? " selected" : "") + '>忙碌</option>' +
+        '<option value="offline"' + (agent.status === "offline" ? " selected" : "") + '>离线</option></select></div>') +
       '<div class="field" style="margin-top:12px"><label>' + (isNew ? "登录密码" : "重置密码（留空则不修改）") +
       '</label><input type="password" id="mPass" placeholder="至少 6 位"></div>';
 
@@ -482,6 +486,7 @@
           await App.api("/api/agents", { method: "POST", body: { username, display_name, role, password } });
         } else {
           const patch = { display_name: display_name || agent.display_name, role };
+          if (modal.querySelector("#mStatus")) patch.status = modal.querySelector("#mStatus").value;
           if (password) patch.password = password;
           await App.api("/api/agents/" + agent.id, { method: "PATCH", body: patch });
         }

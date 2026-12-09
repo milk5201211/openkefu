@@ -133,6 +133,12 @@ def test_agent_management(client, admin_token, agent_token):
     )
     assert forbidden.status_code == 403
 
+    status_patch = client.patch(
+        f"/api/agents/{seat_id}", json={"status": "busy"}, headers=auth(admin_token)
+    )
+    assert status_patch.status_code == 200
+    assert status_patch.json()["agent"]["status"] == "busy"
+
     assert client.delete(f"/api/agents/{seat_id}", headers=auth(admin_token)).status_code == 200
 
 
