@@ -1,0 +1,44 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: openkefu-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?DOMAIN is required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - openkefu
+
+  openkefu:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: openkefu
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      KEFU_HOST: 0.0.0.0
+      KEFU_PORT: 8000
+      KEFU_DATA_DIR: /data
+    expose:
+      - "8000"
+    volumes:
+      - openkefu_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  openkefu_data:
+  caddy_data:
+  caddy_config:

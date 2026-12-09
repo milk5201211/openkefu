@@ -81,6 +81,7 @@
       agents: renderAgents,
       performance: renderPerformance,
       ratings: renderRatings,
+      wecom: renderWecom,
       auto: renderAutoReplies,
       quick: renderQuickReplies,
       audit: renderAudit,
@@ -497,6 +498,120 @@
       await App.api("/api/agents/" + id, { method: "DELETE" });
       App.toast("已删除", "ok");
       loadAgents();
+    } catch (err) { App.toast(err.message, "err"); }
+  }
+
+  /* ---------------- WeCom group channel ---------------- */
+  async function renderWecom() {
+    state.wecomEditing = null;
+    root().innerHTML = head("企业微信群聊", "配置智能机器人回调，群内 @机器人即可自动回复，未命中时可转人工") +
+      '<div class="panel"><div class="panel-head"><h2 id="wecomFormTitle">新增机器人</h2>' +
+      '<span class="badge blue">API 回调模式</span></div><div class="panel-body">' +
+      '<div class="form-grid">' +
+      '<div class="field"><label for="wecomName">机器人名称</label><input id="wecomName" maxlength="64" placeholder="例如：售后支持机器人"></div>' +
+      '<div class="field"><label for="wecomToken">Token</label><input id="wecomToken" type="password" maxlength="64" autocomplete="new-password" placeholder="企业微信后台配置的 Token"></div>' +
+      '<div class="field"><label for="wecomAes">Encoding-AESKey</label><input id="wecomAes" type="password" maxlength="43" autocomplete="new-password" placeholder="43 位 Base64 密钥"></div>' +
+      '<div class="field"><label for="wecomFallback">未命中回复</label><input id="wecomFallback" maxlength="2000" value="已收到您的问题，客服将尽快接入。"></div>' +
+      '<div class="field full"><label for="wecomWelcome">单聊欢迎语</label><textarea id="wecomWelcome" rows="2" maxlength="2000" placeholder="用户当天首次进入机器人单聊时发送，可留空"></textarea></div>' +
+      '<label class="switch-row"><input id="wecomEnabled" type="checkbox" checked> 启用渠道</label>' +
+      '<label class="switch-row"><input id="wecomAuto" type="checkbox" checked> 启用关键词自动回复</label>' +
+      '</div><div class="acts" style="margin-top:14px"><button class="btn primary" id="btnSaveWecom">保存机器人</button>' +
+      '<button class="btn" id="btnCancelWecom" hidden>取消编辑</button></div>' +
+      '<p class="muted small" style="margin-top:12px">Token 与 Encoding-AESKey 保存后不会回显。回调地址必须使用公网 HTTPS 域名，并在企业微信智能机器人后台选择「设置接收消息回调地址」。</p>' +
+      '</div></div><div class="panel"><div class="panel-head"><h2>已配置机器人</h2>' +
+      '<span class="muted small" id="wecomCount"></span></div><div id="wecomList"></div></div>';
+
+    $("wecomToken").placeholder = "企业微信后台配置的 Token";
+    $("wecomAes").placeholder = "43 位 Base64 密钥";
+    $("btnSaveWecom").textContent = "保存机器人";
+    $("btnSaveWecom").addEventListener("click", saveWecomBot);
+    $("btnCancelWecom").addEventListener("click", () => renderWecom());
+    await loadWecomBots();
+  }
+
+  async function loadWecomBots() {
+    try {
+      const data = await App.api("/api/admin/wecom/bots");
+      const bots = data.bots || [];
+      $("wecomCount").textContent = "共 " + bots.length + " 个";
+      $("wecomList").innerHTML = bots.length ? bots.map((bot) => {
+        const callback = location.origin + bot.callback_path;
+        return '<div class="panel-body" style="border-bottom:1px solid var(--line)">' +
+          '<div class="filter-row" style="justify-content:space-between;align-items:flex-start">' +
+          '<div><b>' + App.esc(bot.name) + '</b> ' +
+          (bot.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge gray">已停用</span>') +
+          ' <span class="badge ' + (bot.auto_reply_enabled ? 'blue' : 'gray') + '">' +
+          (bot.auto_reply_enabled ? '自动回复' : '仅人工') + '</span>' +
+          '<div class="muted small" style="margin-top:6px">关联会话 ' + bot.conversation_count +
+          ' · 更新于 ' + App.fmtDateTime(bot.updated_at) + '</div></div>' +
+          '<div class="table-actions"><button class="btn sm" data-wecom-edit="' + bot.id + '">编辑</button>' +
+          '<button class="btn sm" data-wecom-copy="' + App.esc(callback) + '">复制回调地址</button>' +
+          '<button class="btn sm danger" data-wecom-delete="' + bot.id + '">删除</button></div></div>' +
+          '<div class="muted small" style="margin-top:10px;word-break:break-all">' + App.esc(callback) + '</div>' +
+          '<div class="muted small" style="margin-top:4px">未命中回复：' + App.esc(bot.fallback_message || '—') + '</div>' +
+          '</div>';
+      }).join("") : '<div class="empty">尚未配置企业微信机器人</div>';
+
+      $("wecomList").querySelectorAll("[data-wecom-edit]").forEach((btn) =>
+        btn.addEventListener("click", () => editWecomBot(bots.find((b) => b.id === Number(btn.dataset.wecomEdit)))));
+      $("wecomList").querySelectorAll("[data-wecom-copy]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          try { await navigator.clipboard.writeText(btn.dataset.wecomCopy); App.toast("回调地址已复制", "ok"); }
+          catch (err) { App.toast("复制失败，请手动选择地址", "err"); }
+        }));
+      $("wecomList").querySelectorAll("[data-wecom-delete]").forEach((btn) =>
+        btn.addEventListener("click", () => deleteWecomBot(Number(btn.dataset.wecomDelete))));
+    } catch (err) { showError(err); }
+  }
+
+  function editWecomBot(bot) {
+    if (!bot) return;
+    state.wecomEditing = bot.id;
+    $("wecomFormTitle").textContent = "编辑机器人 · " + bot.name;
+    $("wecomName").value = bot.name;
+    $("wecomToken").value = "";
+    $("wecomAes").value = "";
+    $("wecomToken").placeholder = "已保存，留空表示不修改";
+    $("wecomAes").placeholder = "已保存，留空表示不修改";
+    $("wecomFallback").value = bot.fallback_message || "";
+    $("wecomWelcome").value = bot.welcome_message || "";
+    $("wecomEnabled").checked = bot.enabled;
+    $("wecomAuto").checked = bot.auto_reply_enabled;
+    $("btnSaveWecom").textContent = "保存修改";
+    $("btnCancelWecom").hidden = false;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  async function saveWecomBot() {
+    const name = $("wecomName").value.trim();
+    if (!name) return App.toast("请填写机器人名称", "err");
+    const body = {
+      name,
+      enabled: $("wecomEnabled").checked,
+      auto_reply_enabled: $("wecomAuto").checked,
+      fallback_message: $("wecomFallback").value.trim(),
+      welcome_message: $("wecomWelcome").value.trim(),
+    };
+    const token = $("wecomToken").value.trim();
+    const aesKey = $("wecomAes").value.trim();
+    if (!state.wecomEditing || token) body.token = token;
+    if (!state.wecomEditing || aesKey) body.aes_key = aesKey;
+    if (!state.wecomEditing && (!token || !aesKey)) return App.toast("请填写 Token 和 Encoding-AESKey", "err");
+    try {
+      await App.api(state.wecomEditing ? "/api/admin/wecom/bots/" + state.wecomEditing : "/api/admin/wecom/bots", {
+        method: state.wecomEditing ? "PATCH" : "POST", body,
+      });
+      App.toast("机器人配置已保存", "ok");
+      renderWecom();
+    } catch (err) { App.toast(err.message, "err"); }
+  }
+
+  async function deleteWecomBot(id) {
+    if (!window.confirm("确认删除该机器人配置？历史会话会保留，但进行中的会话需先结束。")) return;
+    try {
+      await App.api("/api/admin/wecom/bots/" + id, { method: "DELETE" });
+      App.toast("机器人已删除", "ok");
+      renderWecom();
     } catch (err) { App.toast(err.message, "err"); }
   }
 

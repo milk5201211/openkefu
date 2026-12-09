@@ -345,12 +345,15 @@
     const body = message.kind === "image"
       ? '<img src="' + App.esc(message.content) + '" alt="图片消息" loading="lazy">'
       : App.esc(message.content);
+    const deliveryFailed = message.failed || message.delivery_status === "failed";
     return '<div class="msg ' + (mine ? "mine" : "theirs") + (message.pending ? " pending" : "") + '">' +
       (mine ? "" : '<div class="avatar" style="background:' + App.colorFor(name) + '">' +
         App.esc(App.initials(name)) + "</div>") +
       '<div><div class="bubble">' + body + "</div>" +
       '<div class="meta">' + App.esc(name) + " · " + App.fmtTime(message.created_at) +
-      (message.failed ? ' · <span class="failed">发送失败</span>' : "") +
+      (deliveryFailed ? ' · <span class="failed">企业微信发送失败</span>' +
+        ' <button class="link-btn" data-retry="' + message.id + '">重试</button>' : "") +
+      (message.delivery_error && deliveryFailed ? '<div class="failed">' + App.esc(message.delivery_error) + "</div>" : "") +
       "</div></div></div>";
   }
 
@@ -374,6 +377,17 @@
       rows.push(bubble(m));
     }
     host.innerHTML = rows.join("");
+    host.querySelectorAll("[data-retry]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const data = await App.api("/api/conversations/" + state.current.id + "/messages/" + btn.dataset.retry + "/retry", { method: "POST" });
+          const index = state.messages.findIndex((m) => m.id === data.message.id);
+          if (index >= 0) state.messages[index] = data.message;
+          renderMessages();
+          App.toast(data.message.delivery_status === "sent" ? "已重新发送" : "仍未发送成功", data.message.delivery_status === "sent" ? "ok" : "err");
+        } catch (err) { App.toast(err.message, "err"); btn.disabled = false; }
+      }));
     const box = $("chatScroll");
     box.scrollTop = box.scrollHeight;
   }
@@ -388,6 +402,7 @@
     $("visitorInfo").innerHTML =
       row("访客", c.visitor_name) +
       row("访客 ID", "#" + c.visitor_id) +
+      row("接入渠道", String(c.source || "").startsWith("wecom:") ? "企业微信群聊 / 单聊" : "网站在线客服") +
       row("IP", c.visitor_ip || "—") +
       row("首次访问", App.fmtDateTime(c.visitor_first_seen)) +
       row("来源页", c.visitor_referer || "直接访问") +

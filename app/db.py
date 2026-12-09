@@ -120,6 +120,45 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS wecom_bots (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                TEXT NOT NULL,
+    token               TEXT NOT NULL,
+    aes_key             TEXT NOT NULL,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    auto_reply_enabled  INTEGER NOT NULL DEFAULT 1,
+    fallback_message    TEXT NOT NULL DEFAULT '已收到您的问题，客服将尽快接入。',
+    welcome_message     TEXT NOT NULL DEFAULT '',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wecom_identities (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id      INTEGER NOT NULL REFERENCES wecom_bots(id) ON DELETE CASCADE,
+    external_id TEXT NOT NULL,
+    chat_id     TEXT NOT NULL DEFAULT '',
+    visitor_id  INTEGER NOT NULL REFERENCES visitors(id) ON DELETE CASCADE,
+    created_at  INTEGER NOT NULL,
+    UNIQUE(bot_id, external_id, chat_id)
+);
+
+CREATE TABLE IF NOT EXISTS wecom_messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id          INTEGER NOT NULL REFERENCES wecom_bots(id) ON DELETE CASCADE,
+    msg_id          TEXT NOT NULL,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    response_url    TEXT NOT NULL DEFAULT '',
+    chat_id         TEXT NOT NULL DEFAULT '',
+    external_id     TEXT NOT NULL DEFAULT '',
+    msg_type        TEXT NOT NULL DEFAULT '',
+    stream_id       TEXT NOT NULL DEFAULT '',
+    reply_json      TEXT,
+    created_at      INTEGER NOT NULL,
+    UNIQUE(bot_id, msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_wecom_msg_conv ON wecom_messages(conversation_id, id DESC);
 """
 
 # 轻量迁移：SQLite 的 ALTER TABLE ADD COLUMN 只能在缺列时执行。
@@ -128,6 +167,8 @@ MIGRATIONS = [
     ("leads", "followup_note", "TEXT NOT NULL DEFAULT ''"),
     ("leads", "handled_by", "INTEGER"),
     ("leads", "handled_at", "INTEGER"),
+    ("messages", "delivery_status", "TEXT NOT NULL DEFAULT 'not_required'"),
+    ("messages", "delivery_error", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 DEFAULT_SETTINGS = {
@@ -258,6 +299,143 @@ def set_setting(key: str, value: str) -> None:
 
 def all_settings() -> dict[str, str]:
     return {r["key"]: r["value"] for r in q("SELECT key, value FROM settings")}
+
+
+# --------------------------------------------------------------------------- #
+# WeCom intelligent bot channels
+# --------------------------------------------------------------------------- #
+def list_wecom_bots() -> list[dict]:
+    return q("SELECT * FROM wecom_bots ORDER BY id")
+
+
+def get_wecom_bot(bot_id: int) -> dict | None:
+    return q1("SELECT * FROM wecom_bots WHERE id = ?", (bot_id,))
+
+
+def create_wecom_bot(
+    name: str,
+    token: str,
+    aes_key: str,
+    enabled: bool = True,
+    auto_reply_enabled: bool = True,
+    fallback_message: str = "已收到您的问题，客服将尽快接入。",
+    welcome_message: str = "",
+) -> dict:
+    ts = now()
+    bot_id = execute(
+        "INSERT INTO wecom_bots(name, token, aes_key, enabled, auto_reply_enabled,"
+        " fallback_message, welcome_message, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            name, token, aes_key, int(enabled), int(auto_reply_enabled),
+            fallback_message, welcome_message, ts, ts,
+        ),
+    )
+    return get_wecom_bot(bot_id)  # type: ignore[return-value]
+
+
+def update_wecom_bot(bot_id: int, **fields: Any) -> dict | None:
+    allowed = {
+        "name", "token", "aes_key", "enabled", "auto_reply_enabled",
+        "fallback_message", "welcome_message",
+    }
+    clean = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not clean:
+        return get_wecom_bot(bot_id)
+    clean["updated_at"] = now()
+    sets = ", ".join(f"{k} = ?" for k in clean)
+    execute(f"UPDATE wecom_bots SET {sets} WHERE id = ?", (*clean.values(), bot_id))
+    return get_wecom_bot(bot_id)
+
+
+def delete_wecom_bot(bot_id: int) -> None:
+    execute("DELETE FROM wecom_bots WHERE id = ?", (bot_id,))
+
+
+def get_wecom_identity(bot_id: int, external_id: str, chat_id: str = "") -> dict | None:
+    return q1(
+        "SELECT * FROM wecom_identities WHERE bot_id = ? AND external_id = ? AND chat_id = ?",
+        (bot_id, external_id, chat_id),
+    )
+
+
+def ensure_wecom_identity(
+    bot_id: int, external_id: str, chat_id: str, display_name: str = ""
+) -> dict:
+    row = get_wecom_identity(bot_id, external_id, chat_id)
+    if row:
+        return row
+    visitor = create_visitor(None, "WeCom Intelligent Bot", "wecom")
+    label = display_name.strip() or external_id
+    execute("UPDATE visitors SET name = ? WHERE id = ?", (f"企微 · {label}"[:80], visitor["id"]))
+    identity_id = execute(
+        "INSERT INTO wecom_identities(bot_id, external_id, chat_id, visitor_id, created_at)"
+        " VALUES(?,?,?,?,?)",
+        (bot_id, external_id, chat_id, visitor["id"], now()),
+    )
+    return q1("SELECT * FROM wecom_identities WHERE id = ?", (identity_id,))  # type: ignore[return-value]
+
+
+def get_wecom_message(bot_id: int, msg_id: str) -> dict | None:
+    return q1(
+        "SELECT * FROM wecom_messages WHERE bot_id = ? AND msg_id = ?",
+        (bot_id, msg_id),
+    )
+
+
+def create_wecom_message(
+    bot_id: int,
+    msg_id: str,
+    conversation_id: int,
+    response_url: str = "",
+    chat_id: str = "",
+    external_id: str = "",
+    msg_type: str = "",
+    stream_id: str = "",
+) -> dict | None:
+    existing = get_wecom_message(bot_id, msg_id)
+    if existing:
+        return existing
+    try:
+        record_id = execute(
+            "INSERT INTO wecom_messages(bot_id, msg_id, conversation_id, response_url,"
+            " chat_id, external_id, msg_type, stream_id, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                bot_id, msg_id, conversation_id, response_url, chat_id,
+                external_id, msg_type, stream_id, now(),
+            ),
+        )
+    except sqlite3.IntegrityError:
+        return get_wecom_message(bot_id, msg_id)
+    return q1("SELECT * FROM wecom_messages WHERE id = ?", (record_id,))
+
+
+def set_wecom_reply(bot_id: int, msg_id: str, reply_json: str, stream_id: str = "") -> None:
+    if stream_id:
+        execute(
+            "UPDATE wecom_messages SET reply_json = ?, stream_id = ? WHERE bot_id = ? AND msg_id = ?",
+            (reply_json, stream_id, bot_id, msg_id),
+        )
+    else:
+        execute(
+            "UPDATE wecom_messages SET reply_json = ? WHERE bot_id = ? AND msg_id = ?",
+            (reply_json, bot_id, msg_id),
+        )
+
+
+def latest_wecom_response_url(conversation_id: int) -> str:
+    row = q1(
+        "SELECT response_url FROM wecom_messages WHERE conversation_id = ?"
+        " AND response_url <> '' ORDER BY id DESC LIMIT 1",
+        (conversation_id,),
+    )
+    return row["response_url"] if row else ""
+
+
+def set_message_delivery(message_id: int, status: str, error: str = "") -> None:
+    execute(
+        "UPDATE messages SET delivery_status = ?, delivery_error = ? WHERE id = ?",
+        (status, error[:500], message_id),
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-2f6bff.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](https://www.python.org/)
 [![Stack](https://img.shields.io/badge/stack-FastAPI%20%2B%20SQLite-0f9d58.svg)](#技术架构)
-[![Tests](https://img.shields.io/badge/tests-22%20passed-brightgreen.svg)](tests/test_api.py)
+[![Tests](https://img.shields.io/badge/tests-28%20passed-brightgreen.svg)](tests)
 
 ![首页](docs/screenshots/home.png)
 
@@ -41,6 +41,7 @@
 | 实时链路 | WebSocket 双向推送、25s 心跳、指数退避重连、`client_msg_id` 幂等去重、新会话实时提醒 |
 | 安全防护 | PBKDF2 密码哈希、HMAC 令牌、会话归属校验、上传类型校验、按访客令牌/IP 的滑动窗口限流、关键操作审计 |
 | 接入方式 | 一行 `script` 悬浮组件、iframe 独立页、直接调用 REST API |
+| 企业微信群聊 | 智能机器人 URL 回调、加密验签、消息去重、关键词自动回复、未命中转人工、客服回复同步群聊、发送失败重试 |
 
 会话状态机：`queued（排队）→ active（进行中）→ closed（已结束）`。访客结束会话后可再次发起，系统自动开新会话。
 
@@ -116,6 +117,17 @@ docker compose up -d --build
 <iframe src="https://你的域名/visitor?embed=1" style="width:400px;height:640px;border:0"></iframe>
 ```
 
+## 对接企业微信群聊
+
+1. 将 OpenKefu 部署到公网 HTTPS 域名。
+2. 登录管理后台，进入「企业微信群聊」，新增机器人并填写 **Token** 与 **Encoding-AESKey**。
+3. 复制页面展示的回调地址，格式为 `https://你的域名/api/wecom/callback/{机器人ID}`。
+4. 在企业微信管理后台创建智能机器人，选择 **API 模式 → 设置接收消息回调地址**，填入 Token、Encoding-AESKey 和回调地址。
+5. 将机器人加入群聊。成员 `@机器人` 发送文本后，系统优先匹配「自动回复」规则；未命中时发送配置的兜底回复，并进入客服工作台等待人工接入。
+6. 客服在工作台接入会话后，人工回复会通过企业微信 `response_url` 同步到群聊；发送失败可在消息下方重试。
+
+> 普通群机器人 Webhook 只能主动往群里发消息，不能接收成员消息。本功能使用企业微信智能机器人的加密 URL 回调协议。群聊消息需要成员主动 `@机器人` 才会触发。
+
 ## 配置项
 
 全部通过环境变量注入，无需改代码：
@@ -167,6 +179,7 @@ openkefu/
 │  ├─ db.py         # schema 与全部 SQL
 │  ├─ auth.py       # 密码哈希、令牌签发与校验
 │  ├─ hub.py        # 连接注册与消息扇出
+│  ├─ wecom/        # 企业微信智能机器人渠道（加解密、回调、回复适配）
 │  └─ config.py     # 环境变量配置
 ├─ web/
 │  ├─ index.html    # 落地页
@@ -195,6 +208,9 @@ openkefu/
 | `auto_replies` | 关键词规则 | `keyword`、`match_type`、`enabled` |
 | `leads` | 离线留言 | `name`、`contact`、`content`、`status` |
 | `audit_logs` | 操作审计 | `agent_id`、`action`、`detail`、`ip` |
+| `wecom_bots` | 企业微信机器人配置 | `token`、`aes_key`、`auto_reply_enabled`、`fallback_message` |
+| `wecom_identities` | 企微用户与会话映射 | `bot_id`、`external_id`、`chat_id`、`visitor_id` |
+| `wecom_messages` | 企微回调上下文与去重 | `msg_id`、`response_url`、`reply_json` |
 
 ## API 一览
 
@@ -211,7 +227,10 @@ openkefu/
 | GET | `/api/conversations` | 会话列表（状态/关键词筛选） |
 | GET | `/api/conversations/{id}` | 会话详情与消息 |
 | POST | `/api/conversations/{id}/accept\|transfer\|close` | 接入 / 转接 / 结束 |
-| POST | `/api/conversations/{id}/messages` | 客服发消息 |
+| POST | `/api/conversations/{id}/messages` | 客服发消息（企微会话自动同步） |
+| POST | `/api/conversations/{id}/messages/{mid}/retry` | 重试发送失败的企业微信回复 |
+| GET/POST | `/api/wecom/callback/{bot_id}` | 企业微信 URL 验证 / 消息回调 |
+| GET/POST/PATCH/DELETE | `/api/admin/wecom/bots` | 企业微信机器人配置（管理员） |
 | GET | `/api/conversations/export.csv` | 导出会话记录 |
 | GET/POST/PATCH/DELETE | `/api/agents` `/api/agents/{id}` | 坐席管理（管理员） |
 | GET/POST/PATCH/DELETE | `/api/auto-replies` | 自动回复规则（管理员） |
@@ -233,7 +252,7 @@ openkefu/
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q                    # 22 个接口级用例
+pytest -q                    # 28 个接口与企微渠道用例
 ```
 
 对已运行的实例做真实链路冒烟（含 WebSocket 之外的完整业务流程）：
@@ -244,6 +263,23 @@ python scripts/smoke_test.py http://127.0.0.1:8000
 ```
 
 ## 部署与安全建议
+
+### Docker Compose + Caddy 生产部署
+
+将域名解析到云服务器，并开放 80/443 端口后执行：
+
+```bash
+cp .env.example .env
+# 修改 .env 中的 DOMAIN、管理员密码、客服密码
+docker compose -f deploy/compose.prod.yml up -d --build
+docker compose -f deploy/compose.prod.yml ps
+```
+
+Caddy 会自动申请并续期 HTTPS 证书，同时代理 HTTP 与 WebSocket。应用数据和 Caddy 证书分别保存在命名卷中。查看日志：
+
+```bash
+docker compose -f deploy/compose.prod.yml logs -f openkefu
+```
 
 1. **反向代理 + HTTPS**：Nginx/Caddy 终止 TLS 并转发 WebSocket（`Upgrade`/`Connection` 头），`wss://` 才能正常握手。
 2. **改掉初始密码**：登录后台后立即在「系统设置 → 修改我的密码」更新，并删除或改名默认 `kefu01`。
@@ -271,8 +307,9 @@ location / {
 - [x] 关键词自动回复、个人/公共快捷话术、站点配置
 - [x] 离线留言、坐席绩效、满意度明细、审计与备份
 - [x] 基础限流、会话权限隔离、桌面与移动端适配
+- [x] 企业微信群聊 / 单聊智能机器人渠道、关键词回复与人工接管
 - [ ] 访客黑名单
-- [ ] 多渠道接入（微信公众号、企业微信、邮件）
+- [ ] 多渠道接入（微信公众号、邮件）
 - [ ] 大模型接入（知识库问答、回复草稿）
 - [ ] PostgreSQL / Redis 适配，支持多副本
 - [ ] 消息已读回执与更细的质检报表

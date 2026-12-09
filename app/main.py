@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import mimetypes
 import uuid
 from contextlib import asynccontextmanager
@@ -22,11 +23,11 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, config, db, ratelimit
+from . import auth, config, db, ratelimit, wecom
 from .hub import hub
 
 WEB_DIR = config.BASE_DIR / "web"
@@ -56,7 +57,7 @@ async def lifespan(app: FastAPI):
         loop.set_exception_handler(previous)
 
 
-app = FastAPI(title="OpenKefu", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="OpenKefu", version="1.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -277,6 +278,26 @@ class SettingsIn(BaseModel):
     settings: dict[str, str]
 
 
+class WecomBotIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    token: str = Field(min_length=1, max_length=64)
+    aes_key: str = Field(min_length=43, max_length=43)
+    enabled: bool = True
+    auto_reply_enabled: bool = True
+    fallback_message: str = Field(default="已收到您的问题，客服将尽快接入。", max_length=2000)
+    welcome_message: str = Field(default="", max_length=2000)
+
+
+class WecomBotPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    token: str | None = Field(default=None, min_length=1, max_length=64)
+    aes_key: str | None = Field(default=None, min_length=43, max_length=43)
+    enabled: bool | None = None
+    auto_reply_enabled: bool | None = None
+    fallback_message: str | None = Field(default=None, max_length=2000)
+    welcome_message: str | None = Field(default=None, max_length=2000)
+
+
 # --------------------------------------------------------------------------- #
 # auth
 # --------------------------------------------------------------------------- #
@@ -465,6 +486,129 @@ async def public_config_endpoint():
 
 
 # --------------------------------------------------------------------------- #
+# Enterprise WeChat intelligent bot channel
+# --------------------------------------------------------------------------- #
+@app.get("/api/admin/wecom/bots")
+async def wecom_bots(admin: dict = Depends(admin_only)):
+    rows = []
+    for bot in db.list_wecom_bots():
+        item = wecom.service.public_bot(bot)
+        item["conversation_count"] = db.q1(
+            "SELECT COUNT(*) AS n FROM conversations WHERE source = ?",
+            (f"wecom:{bot['id']}",),
+        )["n"]
+        rows.append(item)
+    return {"bots": rows}
+
+
+@app.post("/api/admin/wecom/bots")
+async def wecom_bot_create(body: WecomBotIn, request: Request, admin: dict = Depends(admin_only)):
+    values = body.model_dump()
+    values["name"] = values["name"].strip()
+    values["token"] = values["token"].strip()
+    values["aes_key"] = values["aes_key"].strip()
+    try:
+        wecom.service.validate_secret_fields(values)
+    except wecom.service.WecomError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    bot = db.create_wecom_bot(**values)
+    db.audit("wecom_bot_create", admin, f"wecom:{bot['id']}", bot["name"], client_ip(request))
+    return {"bot": wecom.service.public_bot(bot)}
+
+
+@app.patch("/api/admin/wecom/bots/{bot_id}")
+async def wecom_bot_update(
+    bot_id: int, body: WecomBotPatch, request: Request, admin: dict = Depends(admin_only)
+):
+    bot = db.get_wecom_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="机器人不存在")
+    values = body.model_dump(exclude_unset=True)
+    for key in ("token", "aes_key"):
+        if key in values:
+            values[key] = str(values[key]).strip()
+            if not values[key]:
+                values.pop(key)
+    if "name" in values:
+        values["name"] = values["name"].strip()
+    try:
+        wecom.service.validate_secret_fields(values, bot)
+    except wecom.service.WecomError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    bot = db.update_wecom_bot(bot_id, **values)
+    db.audit("wecom_bot_update", admin, f"wecom:{bot_id}", "", client_ip(request))
+    return {"bot": wecom.service.public_bot(bot)}
+
+
+@app.delete("/api/admin/wecom/bots/{bot_id}")
+async def wecom_bot_delete(bot_id: int, request: Request, admin: dict = Depends(admin_only)):
+    bot = db.get_wecom_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="机器人不存在")
+    active = db.q1(
+        "SELECT COUNT(*) AS n FROM conversations WHERE source = ? AND status IN ('queued','active')",
+        (f"wecom:{bot_id}",),
+    )["n"]
+    if active:
+        raise HTTPException(status_code=409, detail="请先结束该机器人关联的进行中会话")
+    db.delete_wecom_bot(bot_id)
+    db.audit("wecom_bot_delete", admin, f"wecom:{bot_id}", bot["name"], client_ip(request))
+    return {"ok": True}
+
+
+def _wecom_signature_params(request: Request) -> tuple[str, str, str]:
+    return (
+        request.query_params.get("msg_signature", ""),
+        request.query_params.get("timestamp", ""),
+        request.query_params.get("nonce", ""),
+    )
+
+
+@app.get("/api/wecom/callback")
+@app.get("/api/wecom/callback/{bot_id}")
+async def wecom_verify(request: Request, bot_id: int = 0):
+    signature, timestamp, nonce = _wecom_signature_params(request)
+    echostr = request.query_params.get("echostr", "")
+    try:
+        bot = wecom.service.resolve_bot(bot_id, timestamp, nonce, signature)
+        plaintext = wecom.crypto.verify_url(
+            bot["token"], bot["aes_key"], timestamp, nonce, signature, echostr
+        )
+    except (wecom.service.WecomError, wecom.crypto.WecomCryptoError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return PlainTextResponse(plaintext)
+
+
+@app.post("/api/wecom/callback")
+@app.post("/api/wecom/callback/{bot_id}")
+async def wecom_callback(request: Request, bot_id: int = 0):
+    limit(request, "wecom-callback-ip", budget=600, window=60)
+    signature, timestamp, nonce = _wecom_signature_params(request)
+    try:
+        bot = wecom.service.resolve_bot(bot_id, timestamp, nonce, signature)
+        raw = await request.body()
+        if len(raw) > 1024 * 1024:
+            raise wecom.service.WecomError("回调内容过大", 413)
+        envelope = json.loads(raw or b"{}")
+        encrypted = str(envelope.get("encrypt") or "")
+        if not encrypted:
+            raise wecom.crypto.WecomCryptoError("回调缺少 encrypt 字段")
+        payload = wecom.crypto.decrypt_json(encrypted, bot["aes_key"])
+        reply = await wecom.service.process_callback(bot, payload)
+    except (wecom.service.WecomError, wecom.crypto.WecomCryptoError) as exc:
+        status = exc.status_code if isinstance(exc, wecom.service.WecomError) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="回调请求不是有效 JSON") from exc
+    if reply is None:
+        return Response(status_code=200, content="")
+    encrypted_reply = wecom.crypto.reply_envelope(
+        reply, bot["token"], bot["aes_key"], timestamp, nonce
+    )
+    return Response(content=encrypted_reply, media_type="application/json")
+
+
+# --------------------------------------------------------------------------- #
 # agent side: conversations
 # --------------------------------------------------------------------------- #
 @app.get("/api/conversations")
@@ -585,6 +729,27 @@ async def agent_send(cid: int, body: AgentMessageIn, agent: dict = Depends(curre
     message = await handle_agent_message(
         agent, conversation, body.content, body.kind, body.client_msg_id
     )
+    return {"message": message}
+
+
+@app.post("/api/conversations/{cid}/messages/{mid}/retry")
+async def agent_retry(cid: int, mid: int, agent: dict = Depends(current_agent)):
+    conversation = db.get_conversation(cid)
+    if not conversation:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if not _owns(conversation, agent):
+        raise HTTPException(status_code=409, detail="会话已分配给其他客服，请先转接")
+    message = db.q1(
+        "SELECT * FROM messages WHERE id = ? AND conversation_id = ? AND sender_type = 'agent'",
+        (mid, cid),
+    )
+    if not message:
+        raise HTTPException(status_code=404, detail="回复消息不存在")
+    if message["delivery_status"] != "failed":
+        raise HTTPException(status_code=409, detail="仅失败的企业微信消息可以重试")
+    detail = db.conversation_detail(cid)
+    message = await wecom.service.deliver_agent_message(message, detail)
+    await push_message(message, detail)
     return {"message": message}
 
 
@@ -1037,6 +1202,9 @@ async def handle_agent_message(
     db.execute("UPDATE conversations SET unread_agent = 0 WHERE id = ?", (cid,))
     detail = db.conversation_detail(cid)
     await push_message(message, detail)
+    if str(detail.get("source") or "").startswith("wecom:"):
+        message = await wecom.service.deliver_agent_message(message, detail)
+        await push_message(message, detail)
     return message
 
 
