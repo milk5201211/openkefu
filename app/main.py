@@ -57,7 +57,7 @@ async def lifespan(app: FastAPI):
         loop.set_exception_handler(previous)
 
 
-app = FastAPI(title="OpenKefu", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="OpenKefu", version="1.2.1", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
